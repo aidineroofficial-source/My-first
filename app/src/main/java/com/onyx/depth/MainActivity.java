@@ -9,6 +9,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.Display;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -60,6 +61,7 @@ public class MainActivity extends Activity {
         web.setBackgroundColor(0xFF000000);
         setContentView(web);
         hideSystemBars();
+        requestHighRefreshRate();
 
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -74,6 +76,23 @@ public class MainActivity extends Activity {
         web.setWebViewClient(new AssetServer());
         web.setWebChromeClient(new Chrome());
         web.loadUrl(HOME);
+    }
+
+    /** Ask for the display's fastest mode (120 Hz on Pixel 6 Pro): smoother motion = stronger 3D illusion. */
+    private void requestHighRefreshRate() {
+        try {
+            Display d = getWindowManager().getDefaultDisplay();
+            Display.Mode cur = d.getMode(), best = cur;
+            for (Display.Mode m : d.getSupportedModes()) {
+                if (m.getPhysicalWidth() == cur.getPhysicalWidth() && m.getPhysicalHeight() == cur.getPhysicalHeight()
+                        && m.getRefreshRate() > best.getRefreshRate()) best = m;
+            }
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.preferredDisplayModeId = best.getModeId();
+            getWindow().setAttributes(lp);
+        } catch (Exception e) {
+            Log.w(TAG, "refresh rate", e);
+        }
     }
 
     private void hideSystemBars() {

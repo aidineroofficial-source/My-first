@@ -45,6 +45,17 @@ export class HeadTracker {
     this.video = document.getElementById('cam');
     this._lastVideoTime = -1;
     this._onOrient = (e) => { this.tilt.beta = e.beta; this.tilt.gamma = e.gamma; };
+    // Gyro: rotating the phone moves your eye relative to the screen instantly. The camera only sees
+    // that ~60 ms later, so we add the gyro motion that happened since the camera frame was captured.
+    this.gyro = [];
+    this.gyroOK = false;
+    this._onMotion = (e) => {
+      const r = e.rotationRate; if (!r || r.beta === null) return;
+      const now = performance.now(), dt = Math.min(0.05, (e.interval > 1 ? e.interval / 1000 : e.interval) || 0.016);
+      this.gyro.push({ t: now, rx: (r.beta || 0) * dt * Math.PI / 180, ry: (r.gamma || 0) * dt * Math.PI / 180 });
+      if (this.gyro.length > 120) this.gyro.splice(0, this.gyro.length - 120);
+      this.gyroOK = true;
+    };
     this.applySmoothing();
   }
 
@@ -60,8 +71,10 @@ export class HeadTracker {
     this.mode = mode;
     for (const f of this.filters) f.reset();
     window.removeEventListener('deviceorientation', this._onOrient);
+    window.removeEventListener('devicemotion', this._onMotion);
     if (mode !== 'face') this.stopCamera();
     if (mode === 'face') {
+      window.addEventListener('devicemotion', this._onMotion);
       try { await this.startFace(); }
       catch (err) {
         console.error(err);
@@ -149,6 +162,7 @@ export class HeadTracker {
           const e = this.faceToEye(res.faceLandmarks[0]);
           this.raw = e;
           this.lastSeen = now;
+          this.captureT = now - this.S.camLatency;   // when this frame was actually taken
           this.tracked = true;
           const t = [
             this.filters[0].filter(e.x, now),
@@ -164,11 +178,18 @@ export class HeadTracker {
         }
       }
       if (this.tracked && this.filtered) {
-        // Small look-ahead to hide camera latency.
-        const lead = 0.04 * S.predict;
+        let gx = 0, gy = 0, lead = 0.04 * S.predict;
+        if (S.gyroAssist && this.gyroOK) {
+          // Sum phone rotation since the camera frame was captured -> instant eye shift.
+          let rx = 0, ry = 0;
+          for (const g of this.gyro) if (g.t > this.captureT) { rx += g.rx; ry += g.ry; }
+          const Z = this.filtered.z, sx = S.invertX ? -1 : 1, sy = S.invertY ? -1 : 1;
+          gx = sx * -Z * ry; gy = sy * Z * rx;
+          lead *= 0.35;                               // gyro covers most of the lag; keep a little prediction
+        }
         target = {
-          x: this.filtered.x + this.filters[0].velocity * lead - this.offset.x,
-          y: this.filtered.y + this.filters[1].velocity * lead - this.offset.y,
+          x: this.filtered.x + this.filters[0].velocity * lead - this.offset.x + gx,
+          y: this.filtered.y + this.filters[1].velocity * lead - this.offset.y + gy,
           z: Math.max(120, this.filtered.z),
         };
       }

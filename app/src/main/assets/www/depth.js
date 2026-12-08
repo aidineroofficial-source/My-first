@@ -1,115 +1,196 @@
-// On-device depth estimation (Depth Anything V2 Small, int8) + depth-map clean-up.
+// On-device AI: Depth Anything V2 Small (depth) + LaMa (fills in what's hidden behind the subject),
+// plus the image processing that turns one photo into two 3D layers.
 
-const MODEL_URL = './models/depth_anything_v2_small_q8.onnx';
-const SIZE = 518;
+const DEPTH_URL = './models/depth_anything_v2_small_q8.onnx';
+const LAMA_URL = './models/lama_inpaint.onnx';
+const DSIZE = 518, LSIZE = 512;
 const MEAN = [0.485, 0.456, 0.406], STD = [0.229, 0.224, 0.225];
 
-export class DepthEstimator {
-  constructor() { this.session = null; this.loading = null; }
+let ortPromise = null;
+function getOrt() {
+  if (!ortPromise) ortPromise = (async () => {
+    const ort = await import('./lib/ort.wasm.bundle.min.mjs');
+    ort.env.wasm.wasmPaths = new URL('./lib/', location.href).href;
+    ort.env.logLevel = 'error';
+    ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
+    return ort;
+  })();
+  return ortPromise;
+}
 
-  async init(onStatus = () => {}) {
-    if (this.session) return;
-    if (this.loading) return this.loading;
-    this.loading = (async () => {
-      onStatus('Loading depth AI…');
-      const ort = await import('./lib/ort.wasm.bundle.min.mjs');
-      ort.env.wasm.wasmPaths = new URL('./lib/', location.href).href;
-      ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
-      const buf = await (await fetch(MODEL_URL)).arrayBuffer();
-      onStatus('Preparing depth AI…');
-      this.session = await ort.InferenceSession.create(buf, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
-      this.ort = ort;
+class Model {
+  constructor(url) { this.url = url; this.session = null; this.loading = null; }
+  async init() {
+    if (this.session) return this.session;
+    if (!this.loading) this.loading = (async () => {
+      this.ort = await getOrt();
+      const buf = await (await fetch(this.url)).arrayBuffer();
+      this.session = await this.ort.InferenceSession.create(buf, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+      return this.session;
     })();
     return this.loading;
   }
+}
 
-  // source: canvas / image / ImageBitmap. Returns { data: Float32Array (near = bigger), w, h }.
+export class DepthEstimator extends Model {
+  constructor() { super(DEPTH_URL); }
+  // Returns { data: Float32Array (near = bigger), w, h } at 518×518 (image squashed to square).
   async estimate(source, onStatus = () => {}) {
-    await this.init(onStatus);
+    onStatus('Loading depth AI…');
+    await this.init();
     onStatus('Measuring depth…');
-    const c = document.createElement('canvas'); c.width = SIZE; c.height = SIZE;
-    const g = c.getContext('2d', { willReadFrequently: true });
-    g.drawImage(source, 0, 0, SIZE, SIZE);
-    const px = g.getImageData(0, 0, SIZE, SIZE).data;
-    const n = SIZE * SIZE, input = new Float32Array(3 * n);
-    for (let i = 0; i < n; i++) {
-      input[i]         = (px[i * 4]     / 255 - MEAN[0]) / STD[0];
-      input[i + n]     = (px[i * 4 + 1] / 255 - MEAN[1]) / STD[1];
-      input[i + 2 * n] = (px[i * 4 + 2] / 255 - MEAN[2]) / STD[2];
+    const px = pixels(source, DSIZE, DSIZE), n = DSIZE * DSIZE, input = new Float32Array(3 * n);
+    for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) input[i + c * n] = (px[i * 4 + c] / 255 - MEAN[c]) / STD[c];
+    const t0 = performance.now();
+    const out = await this.session.run({ [this.session.inputNames[0]]: new this.ort.Tensor('float32', input, [1, 3, DSIZE, DSIZE]) });
+    this.lastMs = performance.now() - t0;
+    return { data: Float32Array.from(out[this.session.outputNames[0]].data), w: DSIZE, h: DSIZE };
+  }
+}
+
+export class Inpainter extends Model {
+  constructor() { super(LAMA_URL); }
+  // source: canvas; mask: Uint8Array (1 = fill) at mw×mh. Returns a 512×512 canvas with the holes filled.
+  async fill(source, mask, mw, mh) {
+    await this.init();
+    const px = pixels(source, LSIZE, LSIZE), n = LSIZE * LSIZE;
+    const img = new Float32Array(3 * n), m = new Float32Array(n);
+    for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) img[i + c * n] = px[i * 4 + c] / 255;
+    for (let y = 0; y < LSIZE; y++) {
+      const sy = Math.min(mh - 1, Math.floor((y + 0.5) * mh / LSIZE));
+      for (let x = 0; x < LSIZE; x++) {
+        const sx = Math.min(mw - 1, Math.floor((x + 0.5) * mw / LSIZE));
+        m[y * LSIZE + x] = mask[sy * mw + sx] ? 1 : 0;
+      }
     }
     const t0 = performance.now();
-    const feeds = { [this.session.inputNames[0]]: new this.ort.Tensor('float32', input, [1, 3, SIZE, SIZE]) };
-    const out = await this.session.run(feeds);
-    const data = out[this.session.outputNames[0]].data;
+    const T = this.ort.Tensor;
+    const out = await this.session.run({ image: new T('float32', img, [1, 3, LSIZE, LSIZE]), mask: new T('float32', m, [1, 1, LSIZE, LSIZE]) });
     this.lastMs = performance.now() - t0;
-    return { data: Float32Array.from(data), w: SIZE, h: SIZE };
+    const o = out[this.session.outputNames[0]].data;
+    const scale = maxOf(o) <= 2 ? 255 : 1;
+    const c = document.createElement('canvas'); c.width = LSIZE; c.height = LSIZE;
+    const g = c.getContext('2d'), id = g.createImageData(LSIZE, LSIZE);
+    for (let i = 0; i < n; i++) {
+      id.data[i * 4] = o[i] * scale; id.data[i * 4 + 1] = o[i + n] * scale; id.data[i * 4 + 2] = o[i + 2 * n] * scale; id.data[i * 4 + 3] = 255;
+    }
+    g.putImageData(id, 0, 0);
+    return c;
   }
+}
+
+// ---------- Turning depth into layers ---------------------------------------------------------
+
+// Everything below works on a "work" grid with the photo's aspect ratio (max side WORK).
+const WORK = 640;
+
+// Step 1: clean, edge-aligned depth at work resolution (0 = far, 1 = near).
+export function prepareDepth(raw, photo) {
+  const s = WORK / Math.max(photo.width, photo.height);
+  const w = Math.round(photo.width * s), h = Math.round(photo.height * s);
+  // Robust normalisation.
+  const sorted = Float32Array.from(raw.data).sort(), n0 = sorted.length;
+  const lo = sorted[Math.floor(n0 * 0.01)], hi = sorted[Math.floor(n0 * 0.995)], rg = Math.max(1e-6, hi - lo);
+  // Bilinear resize from the model's square grid.
+  const d = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const fy = Math.max(0, (y + 0.5) * raw.h / h - 0.5), y0 = Math.floor(fy), y1 = Math.min(raw.h - 1, y0 + 1), ty = fy - y0;
+    for (let x = 0; x < w; x++) {
+      const fx = Math.max(0, (x + 0.5) * raw.w / w - 0.5), x0 = Math.floor(fx), x1 = Math.min(raw.w - 1, x0 + 1), tx = fx - x0;
+      const v = (raw.data[y0 * raw.w + x0] * (1 - tx) + raw.data[y0 * raw.w + x1] * tx) * (1 - ty)
+              + (raw.data[y1 * raw.w + x0] * (1 - tx) + raw.data[y1 * raw.w + x1] * tx) * ty;
+      d[y * w + x] = Math.min(1, Math.max(0, (v - lo) / rg));
+    }
+  }
+  // Snap depth edges to the real edges in the photo (guided filter, photo as guide).
+  const gpx = pixels(photo, w, h), I = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) I[i] = (0.299 * gpx[i * 4] + 0.587 * gpx[i * 4 + 1] + 0.114 * gpx[i * 4 + 2]) / 255;
+  const r = Math.max(3, Math.round(w / 90));
+  const q = guidedFilter(I, d, w, h, r, 4e-4);
+  return { d: q, w, h };
+}
+
+// Step 2: split into a foreground "edge" layer and a background layer with the hidden part revealed.
+// Returns depth maps + masks (all Float32 0..1 at w×h, top-down rows).
+export function buildLayers({ d, w, h }, opts = {}) {
+  const tau = opts.tau ?? 0.05;
+  const R = Math.max(6, Math.round(Math.max(w, h) * (opts.reach ?? 0.08)));
+  // Local background depth: what's behind a nearby edge. Thin near things vanish under a min-filter.
+  let B = minFilter(d, w, h, R);
+  B = boxBlur(boxBlur(B, w, h, Math.round(R / 3)), w, h, Math.round(R / 3));
+  for (let i = 0; i < B.length; i++) B[i] = Math.min(B[i], d[i]);
+
+  // Local foreground depth: the near side of nearby edges.
+  let F = maxFilter(d, w, h, R);
+  F = boxBlur(boxBlur(F, w, h, Math.round(R / 3)), w, h, Math.round(R / 3));
+
+  const n = w * h, hard = new Uint8Array(n);
+  for (let i = 0; i < n; i++) hard[i] = d[i] - B[i] > tau ? 1 : 0;
+
+  // Area to inpaint: the band behind each foreground edge, grown a little to remove colour halos.
+  const holeF = maxFilter(Float32Array.from(hard), w, h, 3);
+  const hole = new Uint8Array(n); let holeCount = 0;
+  for (let i = 0; i < n; i++) { hole[i] = holeF[i] > 0.5 ? 1 : 0; holeCount += hole[i]; }
+  const soft = boxBlur(Float32Array.from(holeF), w, h, 2);
+
+  // Foreground alpha: must fully cover the filled area on the inside (so the fill never shows
+  // through the subject), but cut sharply at the real outline on the outside. A pixel belongs to
+  // the foreground if it is closer to the local foreground depth than to the local background.
+  const reach = maxFilter(Float32Array.from(hard), w, h, 8);
+  const alpha = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    if (reach[i] < 0.5) continue;
+    // Anything in front of its local background stays on the foreground (covers multi-level scenes,
+    // e.g. background < body < arm). Only rim pixels next to the outline get the depth test.
+    if (hard[i]) { alpha[i] = 1; continue; }
+    const mid = (B[i] + F[i]) * 0.5, span = Math.max(0.01, (F[i] - B[i]) * 0.25);
+    alpha[i] = smooth(mid - span, mid + span * 0.3, d[i]);
+  }
+  let fa = boxBlur(alpha, w, h, 1);
+  // Fade the inner side gently, well beyond where the fill blends back to the real photo.
+  const innerFade = boxBlur(reach, w, h, 3);
+  for (let i = 0; i < n; i++) fa[i] *= Math.min(1, innerFade[i] * 1.4);
+  // Foreground depth: pushed slightly outward so the cut lands on solid foreground, then smoothed.
+  let fgD = boxBlur(maxFilter(d, w, h, 2), w, h, 1);
+
+  // Background depth: local background inside the hole, the real depth elsewhere, blended softly.
+  let bgD = new Float32Array(n);
+  for (let i = 0; i < n; i++) bgD[i] = d[i] * (1 - soft[i]) + B[i] * soft[i];
+  bgD = boxBlur(bgD, w, h, 1);
+
+  return { w, h, fgD, bgD, alpha: fa, hole, holeSoft: soft, holeRatio: holeCount / n, plainD: boxBlur(maxFilter(d, w, h, 2), w, h, 2) };
+}
+
+// Paste the inpainted pixels into a full-res copy of the photo, only inside the (feathered) hole.
+export function compositeFill(photo, filled, holeSoft, w, h) {
+  const out = document.createElement('canvas'); out.width = photo.width; out.height = photo.height;
+  const g = out.getContext('2d'); g.drawImage(photo, 0, 0);
+  const layer = document.createElement('canvas'); layer.width = photo.width; layer.height = photo.height;
+  const lg = layer.getContext('2d'); lg.imageSmoothingQuality = 'high'; lg.drawImage(filled, 0, 0, photo.width, photo.height);
+  const mc = document.createElement('canvas'); mc.width = w; mc.height = h;
+  const mg = mc.getContext('2d'), id = mg.createImageData(w, h);
+  for (let i = 0; i < w * h; i++) { id.data[i * 4 + 3] = Math.min(255, holeSoft[i] * 1.6 * 255); }
+  mg.putImageData(id, 0, 0);
+  lg.globalCompositeOperation = 'destination-in'; lg.imageSmoothingQuality = 'high';
+  lg.drawImage(mc, 0, 0, photo.width, photo.height);
+  g.drawImage(layer, 0, 0);
+  return out;
+}
+
+// Float 0..1 (top-down) → Float32 rows flipped bottom-up for WebGL (uploaded as 16-bit half floats,
+// so there are no visible depth "steps").
+export function toTex(a, w, h) {
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) { const s = y * w, t = (h - 1 - y) * w; for (let x = 0; x < w; x++) out[t + x] = Math.min(1, Math.max(0, a[s + x])); }
+  return { data: out, w, h };
 }
 
 // Read a grey depth PNG into a float array (used for the bundled sample).
 export async function depthFromImage(url) {
   const img = await loadBitmap(url);
-  const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
-  const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, 0, 0);
-  const px = g.getImageData(0, 0, c.width, c.height).data;
-  const out = new Float32Array(c.width * c.height);
+  const px = pixels(img, img.width, img.height), out = new Float32Array(img.width * img.height);
   for (let i = 0; i < out.length; i++) out[i] = px[i * 4];
-  return { data: out, w: c.width, h: c.height };
-}
-
-// Normalise, push foreground edges outward (so stretching happens on the background,
-// not on the subject), then smooth. Output: Uint8 rows flipped bottom-up for WebGL.
-export function processDepth({ data, w, h }, { dilate = 3, blur = 2 } = {}) {
-  const n = w * h;
-  // Robust min/max via percentiles.
-  const sorted = Float32Array.from(data).sort();
-  const lo = sorted[Math.floor(n * 0.01)], hi = sorted[Math.floor(n * 0.995)];
-  const range = Math.max(1e-6, hi - lo);
-  let a = new Float32Array(n);
-  for (let i = 0; i < n; i++) a[i] = Math.min(1, Math.max(0, (data[i] - lo) / range));
-
-  if (dilate > 0) a = maxFilter(a, w, h, dilate);
-  for (let p = 0; p < 2; p++) a = boxBlur(a, w, h, blur);
-
-  const out = new Uint8Array(n);
-  for (let y = 0; y < h; y++) {
-    const src = y * w, dst = (h - 1 - y) * w;
-    for (let x = 0; x < w; x++) out[dst + x] = Math.round(a[src + x] * 255);
-  }
-  return { data: out, w, h };
-}
-
-function maxFilter(a, w, h, r) {
-  const t = new Float32Array(a.length), o = new Float32Array(a.length);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    let m = 0; for (let k = -r; k <= r; k++) { const xx = Math.min(w - 1, Math.max(0, x + k)); const v = a[y * w + xx]; if (v > m) m = v; }
-    t[y * w + x] = m;
-  }
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    let m = 0; for (let k = -r; k <= r; k++) { const yy = Math.min(h - 1, Math.max(0, y + k)); const v = t[yy * w + x]; if (v > m) m = v; }
-    o[y * w + x] = m;
-  }
-  return o;
-}
-
-function boxBlur(a, w, h, r) {
-  if (r <= 0) return a;
-  const t = new Float32Array(a.length), o = new Float32Array(a.length), d = 2 * r + 1;
-  for (let y = 0; y < h; y++) {
-    let s = 0; for (let k = -r; k <= r; k++) s += a[y * w + Math.min(w - 1, Math.max(0, k))];
-    for (let x = 0; x < w; x++) {
-      t[y * w + x] = s / d;
-      s += a[y * w + Math.min(w - 1, x + r + 1)] - a[y * w + Math.max(0, x - r)];
-    }
-  }
-  for (let x = 0; x < w; x++) {
-    let s = 0; for (let k = -r; k <= r; k++) s += t[Math.min(h - 1, Math.max(0, k)) * w + x];
-    for (let y = 0; y < h; y++) {
-      o[y * w + x] = s / d;
-      s += t[Math.min(h - 1, y + r + 1) * w + x] - t[Math.max(0, y - r) * w + x];
-    }
-  }
-  return o;
+  return { data: out, w: img.width, h: img.height };
 }
 
 export async function loadBitmap(src) {
@@ -117,11 +198,78 @@ export async function loadBitmap(src) {
   const r = await fetch(src); return await createImageBitmap(await r.blob(), { imageOrientation: 'from-image' });
 }
 
-// Downscale big photos so textures stay fast on the GPU.
 export function toCanvas(bmp, maxSide = 2048) {
   const s = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
   const c = document.createElement('canvas');
   c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
   c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
   return c;
+}
+
+// ---------- small image helpers ---------------------------------------------------------------
+
+function pixels(src, w, h) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d', { willReadFrequently: true }); g.imageSmoothingQuality = 'high';
+  g.drawImage(src, 0, 0, w, h);
+  return g.getImageData(0, 0, w, h).data;
+}
+function smooth(a, b, x) { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); }
+function maxOf(a) { let m = -Infinity; for (let i = 0; i < a.length; i += 97) if (a[i] > m) m = a[i]; return m; }
+
+function guidedFilter(I, p, w, h, r, eps) {
+  const n = w * h, Ip = new Float32Array(n), II = new Float32Array(n);
+  for (let i = 0; i < n; i++) { Ip[i] = I[i] * p[i]; II[i] = I[i] * I[i]; }
+  const mI = boxBlur(I, w, h, r), mp = boxBlur(p, w, h, r), mIp = boxBlur(Ip, w, h, r), mII = boxBlur(II, w, h, r);
+  const a = new Float32Array(n), b = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = mII[i] - mI[i] * mI[i], cv = mIp[i] - mI[i] * mp[i];
+    a[i] = cv / (v + eps); b[i] = mp[i] - a[i] * mI[i];
+  }
+  const ma = boxBlur(a, w, h, r), mb = boxBlur(b, w, h, r), q = new Float32Array(n);
+  for (let i = 0; i < n; i++) q[i] = Math.min(1, Math.max(0, ma[i] * I[i] + mb[i]));
+  return q;
+}
+
+function rankFilter(a, w, h, r, isMax) {
+  const t = new Float32Array(a.length), o = new Float32Array(a.length);
+  const pass = (src, dst, len, count, stride, step) => {
+    // Van Herk / Gil-Werman style sliding window via a monotonic deque, O(n).
+    const q = new Int32Array(len), vals = new Float32Array(len);
+    for (let line = 0; line < count; line++) {
+      const base = line * stride;
+      let head = 0, tail = 0;
+      for (let i = 0; i < len + r; i++) {
+        if (i < len) {
+          const v = src[base + i * step];
+          while (tail > head && (isMax ? vals[tail - 1] <= v : vals[tail - 1] >= v)) tail--;
+          q[tail] = i; vals[tail] = v; tail++;
+        }
+        const c = i - r;
+        if (c >= 0) {
+          while (q[head] < c - r) head++;
+          dst[base + c * step] = vals[head];
+        }
+      }
+    }
+  };
+  pass(a, t, w, h, w, 1);
+  pass(t, o, h, w, 1, w);
+  return o;
+}
+export function maxFilter(a, w, h, r) { return r > 0 ? rankFilter(a, w, h, r, true) : Float32Array.from(a); }
+export function minFilter(a, w, h, r) { return r > 0 ? rankFilter(a, w, h, r, false) : Float32Array.from(a); }
+
+export function boxBlur(a, w, h, r) {
+  if (r <= 0) return Float32Array.from(a);
+  const t = new Float32Array(a.length), o = new Float32Array(a.length), d = 2 * r + 1;
+  for (let y = 0; y < h; y++) {
+    let s = 0; for (let k = -r; k <= r; k++) s += a[y * w + Math.min(w - 1, Math.max(0, k))];
+    for (let x = 0; x < w; x++) { t[y * w + x] = s / d; s += a[y * w + Math.min(w - 1, x + r + 1)] - a[y * w + Math.max(0, x - r)]; }
+  }
+  for (let x = 0; x < w; x++) {
+    let s = 0; for (let k = -r; k <= r; k++) s += t[Math.min(h - 1, Math.max(0, k)) * w + x];
+    for (let y = 0; y < h; y++) { o[y * w + x] = s / d; s += t[Math.min(h - 1, y + r + 1) * w + x] - t[Math.max(0, y - r) * w + x]; }
+  }
+  return o;
 }

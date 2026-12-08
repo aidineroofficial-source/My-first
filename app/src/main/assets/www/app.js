@@ -4,15 +4,15 @@
 
 import * as THREE from './lib/three.module.js';
 import { HeadTracker } from './tracking.js';
-import { DepthEstimator, depthFromImage, processDepth, loadBitmap, toCanvas } from './depth.js';
+import { DepthEstimator, Inpainter, depthFromImage, prepareDepth, buildLayers, compositeFill, toTex, loadBitmap, toCanvas } from './depth.js';
 import { RoomScene, PhotoScene } from './scenes.js';
 
 // ---------- Settings --------------------------------------------------------------------------
 
 const DEFAULTS = {
   scene: 'room', track: 'face',
-  depth: 90, pop: 0.35, boost: 1.0, smoothing: 0.45, predict: 1.0,
-  fit: 'fill', showCam: false, showStats: false,
+  depth: 110, pop: 0.3, boost: 1.0, smoothing: 0.45, predict: 1.0, relight: 0.25,
+  fit: 'fill', showCam: false, showStats: false, layers: true, frame: true, gyroAssist: true, camLatency: 60,
   viewDist: 350, fov: 84, ipd: 63, camOffset: 72, invertX: false, invertY: false,
 };
 const S = Object.assign({}, DEFAULTS, readStore());
@@ -39,10 +39,11 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPrefere
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.setClearColor(0x000000, 1);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera();
-camera.matrixAutoUpdate = true;
 
 const room = new RoomScene();
 const photo = new PhotoScene();
@@ -78,6 +79,7 @@ async function setTrack(mode) {
   S.track = mode; save(); syncUI();
   try { await tracker.setMode(mode); }
   catch (e) {
+    if (S.track !== mode) return;   // user already picked something else
     toast('Face tracking needs the camera — switched to Tilt.');
     S.track = 'tilt'; save(); syncUI(); await tracker.setMode('tilt');
   }
@@ -97,12 +99,45 @@ window.addEventListener('pointerup', () => { drag = null; tracker.touch.active =
 // ---------- Photos ------------------------------------------------------------------------------
 
 const estimator = new DepthEstimator();
+const inpainter = new Inpainter();
+let photoToken = 0, enhanceMsg = '';
+let current = null;   // { canvas, L } for the photo on screen
+const nextFrame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
 
 async function showPhoto(canvasImg, depthRaw) {
-  const d = processDepth(depthRaw, { dilate: 3, blur: 2 });
-  photo.setPhoto(canvasImg, d, renderer);
+  const token = ++photoToken;
+  busy('Building 3D…');
+  await nextFrame();
+  const prepared = prepareDepth(depthRaw, canvasImg);
+  const L = buildLayers(prepared);
+  current = { canvas: canvasImg, L };
+  // 1) Show it in 3D right away.
+  photo.setSimple(canvasImg, toTex(L.plainD, L.w, L.h), renderer);
   photo.layout(SCREEN.W, SCREEN.H, S);
   setScene('photo');
+  busy(null);
+  // 2) In the background, cut the subject out and AI-fill what's hidden behind it.
+  if (S.layers) enhance(token);
+}
+
+async function enhance(token) {
+  const c = current; if (!c) return;
+  const { canvas: img, L } = c;
+  if (L.holeRatio < 0.002) { enhanceMsg = ''; return; }
+  try {
+    enhanceMsg = 'Filling hidden areas…';
+    const t0 = performance.now();
+    const filled = await inpainter.fill(img, L.hole, L.w, L.h);
+    if (token !== photoToken) return;
+    const bgCanvas = compositeFill(img, filled, L.holeSoft, L.w, L.h);
+    photo.setLayers(img, bgCanvas, { fgD: toTex(L.fgD, L.w, L.h), bgD: toTex(L.bgD, L.w, L.h), alpha: toTex(L.alpha, L.w, L.h) }, renderer);
+    photo.layout(SCREEN.W, SCREEN.H, S);
+    enhanceMsg = '';
+    toast(`Layers ready${S.showStats ? ' in ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s' : ''} — lean to look around`);
+  } catch (e) {
+    console.error(e); enhanceMsg = '';
+    if (token === photoToken) toast('Layer fill failed: ' + (e && e.message ? e.message : e));
+  }
 }
 
 async function loadSample() {
@@ -144,6 +179,7 @@ const panel = $('panel');
 const SLIDERS = [
   { k: 'depth', label: 'Depth', min: 10, max: 260, step: 1, fmt: (v) => v + ' mm', photo: true },
   { k: 'pop', label: 'Pop-out', min: 0, max: 0.9, step: 0.01, fmt: (v) => Math.round(v * 100) + '%', photo: true },
+  { k: 'relight', label: 'Relight', min: 0, max: 1, step: 0.01, fmt: (v) => Math.round(v * 100) + '%', photo: true },
   { k: 'boost', label: 'Parallax boost', min: 1, max: 3, step: 0.05, fmt: (v) => v.toFixed(2) + '×' },
   { k: 'smoothing', label: 'Smoothing', min: 0, max: 1, step: 0.01, fmt: (v) => Math.round(v * 100) + '%', after: () => tracker.applySmoothing() },
 ];
@@ -152,14 +188,18 @@ const ADV = [
   { k: 'ipd', label: 'Eye spacing', min: 52, max: 76, step: 1, fmt: (v) => v + ' mm' },
   { k: 'camOffset', label: 'Camera above centre', min: 0, max: 100, step: 1, fmt: (v) => v + ' mm' },
   { k: 'viewDist', label: 'Home distance', min: 150, max: 700, step: 5, fmt: (v) => (v / 10).toFixed(0) + ' cm' },
-  { k: 'predict', label: 'Latency compensation', min: 0, max: 2, step: 0.05, fmt: (v) => Math.round(v * 100) + '%' },
+  { k: 'predict', label: 'Motion prediction', min: 0, max: 2, step: 0.05, fmt: (v) => Math.round(v * 100) + '%' },
+  { k: 'camLatency', label: 'Camera delay', min: 0, max: 150, step: 5, fmt: (v) => v + ' ms' },
 ];
 const TOGGLES = [
   { k: 'fit', label: 'Fill screen', on: () => S.fit === 'fill', flip: () => { S.fit = S.fit === 'fill' ? 'fit' : 'fill'; if (photo.mesh) photo.layout(SCREEN.W, SCREEN.H, S); } },
+  { k: 'layers', label: 'AI fill behind', on: () => S.layers, flip: () => { S.layers = !S.layers; if (S.layers && current && !photo.layered) enhance(photoToken); } },
+  { k: 'frame', label: 'Window frame', on: () => S.frame, flip: () => { S.frame = !S.frame; } },
   { k: 'showCam', label: 'Camera preview', on: () => S.showCam, flip: () => { S.showCam = !S.showCam; } },
   { k: 'showStats', label: 'Stats', on: () => S.showStats, flip: () => { S.showStats = !S.showStats; } },
 ];
 const ADV_TOGGLES = [
+  { k: 'gyroAssist', label: 'Gyro assist', on: () => S.gyroAssist, flip: () => { S.gyroAssist = !S.gyroAssist; } },
   { k: 'invertX', label: 'Invert X', on: () => S.invertX, flip: () => { S.invertX = !S.invertX; } },
   { k: 'invertY', label: 'Invert Y', on: () => S.invertY, flip: () => { S.invertY = !S.invertY; } },
 ];
@@ -194,6 +234,7 @@ function syncUI() {
   for (const s of [...SLIDERS, ...ADV]) s.sync && s.sync();
   $('cam').classList.toggle('show', S.showCam && S.track === 'face');
   $('stats').style.display = S.showStats ? '' : 'none';
+  $('frameFx').classList.toggle('show', S.frame);
 }
 
 $('segScene').addEventListener('click', (e) => { const v = e.target.dataset.v; if (v) setScene(v); });
@@ -220,13 +261,13 @@ function frame(now) {
   const eye = tracker.update(now, SCREEN);
   applyOffAxis(eye);
   if (room.group.visible) room.update(now);
-  if (photo.group.visible) photo.update(S);
+  if (photo.group.visible) photo.update(S, eye);
   renderer.render(scene, camera);
 
   frames++;
   if (now - fpsT > 500) {
     fps = Math.round(frames * 1000 / (now - fpsT)); frames = 0; fpsT = now;
-    statusEl.textContent = tracker.status;
+    statusEl.textContent = tracker.status + (enhanceMsg ? ' · ' + enhanceMsg : '');
     dot.className = tracker.tracked ? 'on' : (S.track === 'face' ? 'warn' : '');
     if (S.showStats) statsEl.textContent = `${fps} fps · eye ${eye.x.toFixed(0)}, ${eye.y.toFixed(0)}, ${eye.z.toFixed(0)} mm · screen ${SCREEN.W.toFixed(0)}×${SCREEN.H.toFixed(0)} mm`;
   }
@@ -236,7 +277,7 @@ function frame(now) {
 // ---------- Start --------------------------------------------------------------------------------
 
 // Test hook (used by automated checks; harmless on the phone).
-window.__onyx = { S, tracker, setScene, setTrack, loadSample, loadPhotoFile, estimator, photo, room, SCREEN: () => SCREEN };
+window.__onyx = { S, tracker, setScene, setTrack, loadSample, loadPhotoFile, estimator, inpainter, photo, room, SCREEN: () => SCREEN, enh: () => enhanceMsg };
 
 resize();
 syncUI();
