@@ -5,7 +5,8 @@
 import * as THREE from './lib/three.module.js';
 import { HeadTracker } from './tracking.js';
 import { DepthEstimator, Inpainter, depthFromImage, prepareDepth, buildLayers, compositeFill, toTex, loadBitmap, toCanvas } from './depth.js';
-import { RoomScene, PhotoScene } from './scenes.js';
+import { RoomScene, PhotoScene, VideoScene } from './scenes.js';
+import { openVideo, convertVideo, QUALITY } from './video.js';
 import { MotionLoop } from './loop.js';
 
 // ---------- Settings --------------------------------------------------------------------------
@@ -15,6 +16,7 @@ const DEFAULTS = {
   depth: 110, pop: 0.3, boost: 1.0, smoothing: 0.45, predict: 1.0, relight: 0.25,
   fit: 'fill', showCam: false, showStats: false, layers: true, frame: true, gyroAssist: true, camLatency: 60,
   viewDist: 350, fov: 84, ipd: 63, camOffset: 72, invertX: false, invertY: false,
+  videoQuality: 'balanced', sound: false,
   zoom: 0, loopSpeed: 1, loopSmooth: 0.5, loopAmp: 60, loopZoom: 70,
 };
 const S = Object.assign({}, DEFAULTS, readStore());
@@ -49,7 +51,8 @@ const camera = new THREE.PerspectiveCamera();
 
 const room = new RoomScene();
 const photo = new PhotoScene();
-scene.add(room.group, photo.group);
+const vscene = new VideoScene();
+scene.add(room.group, photo.group, vscene.group);
 
 let SCREEN = screenMM();
 
@@ -70,6 +73,7 @@ function resize() {
   SCREEN = screenMM();
   room.build(SCREEN.W, SCREEN.H);
   if (photo.mesh) photo.layout(SCREEN.W, SCREEN.H, S);
+  vscene.layout(SCREEN.W, SCREEN.H, S);
 }
 window.addEventListener('resize', resize);
 
@@ -205,13 +209,45 @@ async function loadPhotoFile(file) {
   busy(null);
 }
 
+// ---------- Videos -------------------------------------------------------------------------------
+
+let convertCancel = false;
+async function loadVideoFile(file) {
+  convertCancel = false;
+  busy('Opening video…', true);
+  let v = null;
+  try {
+    v = await openVideo(file);
+    if (v.duration > 30.5) toast('Using the first 30 seconds');
+    const depth = await convertVideo(file, v, S.videoQuality, (p, eta) => {
+      busy(`Making 3D video… ${Math.round(p * 100)}%` + (eta > 1 ? ` · about ${fmtTime(eta)} left` : ''), true);
+    }, () => convertCancel);
+    vscene.set(v, depth);
+    vscene.layout(SCREEN.W, SCREEN.H, S);
+    v.currentTime = 0; v.muted = !S.sound; v.loop = true;
+    setScene('video');
+    await v.play().catch(() => {});
+  } catch (e) {
+    if (v && vscene.video !== v) { v.pause(); v.removeAttribute('src'); v.load(); }
+    if (String(e.message) !== 'cancelled') { console.error(e); toast('Video failed: ' + (e && e.message ? e.message : e)); }
+    else toast('Cancelled');
+  }
+  busy(null);
+}
+const fmtTime = (s) => s >= 90 ? Math.round(s / 60) + ' min' : Math.round(s) + ' s';
+const videoInput = document.getElementById('videoFile');
+videoInput.addEventListener('change', () => { const f = videoInput.files && videoInput.files[0]; if (f) loadVideoFile(f); videoInput.value = ''; });
+
 const fileInput = document.getElementById('file');
 fileInput.addEventListener('change', () => { const f = fileInput.files && fileInput.files[0]; if (f) loadPhotoFile(f); fileInput.value = ''; });
 
 function setScene(v) {
+  if (v === 'video' && !vscene.mesh) { S.scene = v; syncUI(); return; }   // wait for a video to be chosen
   S.scene = v; save(); syncUI();
   room.group.visible = v === 'room';
   photo.group.visible = v === 'photo';
+  vscene.group.visible = v === 'video';
+  if (vscene.video) { if (v === 'video') vscene.video.play().catch(() => {}); else vscene.video.pause(); }
   if (v === 'photo' && !photo.mesh) loadSample();
 }
 
@@ -245,6 +281,7 @@ const TOGGLES = [
   { k: 'fit', label: 'Fill screen', on: () => S.fit === 'fill', flip: () => { S.fit = S.fit === 'fill' ? 'fit' : 'fill'; if (photo.mesh) photo.layout(SCREEN.W, SCREEN.H, S); } },
   { k: 'layers', label: 'AI fill behind', on: () => S.layers, flip: () => { S.layers = !S.layers; if (S.layers && current && !photo.layered) enhance(photoToken); } },
   { k: 'frame', label: 'Window frame', on: () => S.frame, flip: () => { S.frame = !S.frame; } },
+  { k: 'sound', label: 'Video sound', on: () => S.sound, flip: () => { S.sound = !S.sound; if (vscene.video) vscene.video.muted = !S.sound; } },
   { k: 'showCam', label: 'Camera preview', on: () => S.showCam, flip: () => { S.showCam = !S.showCam; } },
   { k: 'showStats', label: 'Stats', on: () => S.showStats, flip: () => { S.showStats = !S.showStats; } },
 ];
@@ -279,7 +316,9 @@ function syncUI() {
   for (const b of $('segScene').children) b.classList.toggle('on', b.dataset.v === S.scene);
   for (const b of $('segTrack').children) b.classList.toggle('on', b.dataset.v === S.track);
   $('photoBtns').style.display = S.scene === 'photo' ? 'flex' : 'none';
-  for (const el of document.querySelectorAll('[data-photo]')) el.style.display = S.scene === 'photo' ? '' : 'none';
+  $('videoBtns').style.display = S.scene === 'video' ? '' : 'none';
+  for (const b of $('segQuality').children) b.classList.toggle('on', b.dataset.v === S.videoQuality);
+  for (const el of document.querySelectorAll('[data-photo]')) el.style.display = S.scene === 'photo' || S.scene === 'video' ? '' : 'none';
   for (const t of [...TOGGLES, ...ADV_TOGGLES]) t.el.classList.toggle('on', t.on());
   for (const s of [...SLIDERS, ...ADV, ...LOOP_SLIDERS]) s.sync && s.sync();
   const rb = $('recBtn'); rb.className = loop.state; rb.querySelector('span').textContent = loop.state === 'rec' ? 'Stop' : loop.state === 'play' ? 'Live' : 'Rec';
@@ -292,6 +331,9 @@ function syncUI() {
 $('segScene').addEventListener('click', (e) => { const v = e.target.dataset.v; if (v) setScene(v); });
 $('segTrack').addEventListener('click', (e) => { const v = e.target.dataset.v; if (v) setTrack(v); });
 $('pickBtn').addEventListener('click', () => fileInput.click());
+$('pickVideoBtn').addEventListener('click', () => videoInput.click());
+$('segQuality').addEventListener('click', (e) => { const v = e.target.dataset.v; if (v) { S.videoQuality = v; save(); syncUI(); } });
+$('busyCancel').addEventListener('click', () => { convertCancel = true; });
 $('sampleBtn').addEventListener('click', loadSample);
 $('recenterBtn').addEventListener('click', () => { tracker.recenter(); save(); syncUI(); toast('Recentered'); });
 $('closeBtn').addEventListener('click', () => panel.classList.add('hidden'));
@@ -309,7 +351,11 @@ window.onyxBack = () => { if (!panel.classList.contains('hidden')) { panel.class
 
 let toastTimer = 0;
 function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add('hidden'), 2600); }
-function busy(msg) { const b = $('busy'); if (msg) { $('busyText').textContent = msg; b.classList.remove('hidden'); } else b.classList.add('hidden'); }
+function busy(msg, cancellable = false) {
+  const b = $('busy');
+  if (msg) { $('busyText').textContent = msg; $('busyCancel').style.display = cancellable ? '' : 'none'; b.classList.remove('hidden'); }
+  else b.classList.add('hidden');
+}
 
 // ---------- Main loop ----------------------------------------------------------------------------
 
@@ -329,8 +375,10 @@ function frame(now) {
   room.group.position.z = zoom; photo.group.position.z = zoom;
   room.group.updateMatrixWorld(); photo.group.updateMatrixWorld();
   applyOffAxis(eye);
+  vscene.group.position.z = zoom; vscene.group.updateMatrixWorld();
   if (room.group.visible) room.update(now);
   if (photo.group.visible) photo.update(S, eye);
+  if (vscene.group.visible) vscene.update(S, eye);
   renderer.render(scene, camera);
 
   frames++;
@@ -348,10 +396,10 @@ function frame(now) {
 // ---------- Start --------------------------------------------------------------------------------
 
 // Test hook (used by automated checks; harmless on the phone).
-window.__onyx = { S, tracker, loop, recTap, playPreset, setScene, setTrack, loadSample, loadPhotoFile, estimator, inpainter, photo, room, SCREEN: () => SCREEN, enh: () => enhanceMsg };
+window.__onyx = { S, tracker, loop, vscene, loadVideoFile, recTap, playPreset, setScene, setTrack, loadSample, loadPhotoFile, estimator, inpainter, photo, room, SCREEN: () => SCREEN, enh: () => enhanceMsg };
 
 resize();
 syncUI();
-setScene(S.scene);
+setScene(S.scene === 'video' ? 'room' : S.scene);
 requestAnimationFrame(frame);
 setTrack(S.track);

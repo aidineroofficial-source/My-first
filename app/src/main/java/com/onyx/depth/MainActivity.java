@@ -152,7 +152,7 @@ public class MainActivity extends Activity {
         MIME.put("html", "text/html"); MIME.put("js", "text/javascript"); MIME.put("mjs", "text/javascript");
         MIME.put("css", "text/css"); MIME.put("wasm", "application/wasm"); MIME.put("json", "application/json");
         MIME.put("png", "image/png"); MIME.put("jpg", "image/jpeg"); MIME.put("jpeg", "image/jpeg");
-        MIME.put("svg", "image/svg+xml"); MIME.put("onnx", "application/octet-stream"); MIME.put("task", "application/octet-stream");
+        MIME.put("svg", "image/svg+xml"); MIME.put("mp4", "video/mp4"); MIME.put("onnx", "application/octet-stream"); MIME.put("task", "application/octet-stream");
     }
 
     private class AssetServer extends WebViewClient {
@@ -217,11 +217,14 @@ public class MainActivity extends Activity {
         public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
             if (pendingFiles != null) pendingFiles.onReceiveValue(null);
             pendingFiles = callback;
+            boolean video = false;
+            String[] types = params.getAcceptTypes();
+            if (types != null) for (String t : types) if (t != null && t.startsWith("video")) video = true;
             Intent i = new Intent(Intent.ACTION_GET_CONTENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
-            i.setType("image/*");
+            i.setType(video ? "video/*" : "image/*");
             try {
-                startActivityForResult(Intent.createChooser(i, "Choose a photo"), REQ_PICK);
+                startActivityForResult(Intent.createChooser(i, video ? "Choose a video" : "Choose a photo"), REQ_PICK);
             } catch (Exception e) {
                 pendingFiles = null;
                 callback.onReceiveValue(null);

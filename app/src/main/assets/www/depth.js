@@ -1,58 +1,40 @@
 // On-device AI: Depth Anything V2 Small (depth) + LaMa (fills in what's hidden behind the subject),
 // plus the image processing that turns one photo into two 3D layers.
 
+import { ai } from './ai.js';
+
 const DEPTH_URL = './models/depth_anything_v2_small_q8.onnx';
 const LAMA_URL = './models/lama_inpaint.onnx';
-const DSIZE = 518, LSIZE = 512;
+const LSIZE = 512;
 const MEAN = [0.485, 0.456, 0.406], STD = [0.229, 0.224, 0.225];
 
-let ortPromise = null;
-function getOrt() {
-  if (!ortPromise) ortPromise = (async () => {
-    const ort = await import('./lib/ort.wasm.bundle.min.mjs');
-    ort.env.wasm.wasmPaths = new URL('./lib/', location.href).href;
-    ort.env.logLevel = 'error';
-    ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
-    return ort;
-  })();
-  return ortPromise;
+// Model input size: long side `long`, short side scaled to keep the photo's shape (multiples of 14).
+export function depthSize(w, h, long) {
+  const r = Math.min(w, h) / Math.max(w, h), s = Math.max(14, Math.round(long * r / 14) * 14);
+  return w >= h ? [long, s] : [s, long];
 }
 
-class Model {
-  constructor(url) { this.url = url; this.session = null; this.loading = null; }
-  async init() {
-    if (this.session) return this.session;
-    if (!this.loading) this.loading = (async () => {
-      this.ort = await getOrt();
-      const buf = await (await fetch(this.url)).arrayBuffer();
-      this.session = await this.ort.InferenceSession.create(buf, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
-      return this.session;
-    })();
-    return this.loading;
-  }
-}
-
-export class DepthEstimator extends Model {
-  constructor() { super(DEPTH_URL); }
-  // Returns { data: Float32Array (near = bigger), w, h } at 518×518 (image squashed to square).
-  async estimate(source, onStatus = () => {}) {
+export class DepthEstimator {
+  // Runs in the background worker. Returns { data: Float32Array (near = bigger), w, h }.
+  async estimate(source, onStatus = () => {}, long = 518) {
     onStatus('Loading depth AI…');
-    await this.init();
+    const info = await ai.load('depth', DEPTH_URL);
     onStatus('Measuring depth…');
-    const px = pixels(source, DSIZE, DSIZE), n = DSIZE * DSIZE, input = new Float32Array(3 * n);
+    const sw = source.videoWidth || source.width, sh = source.videoHeight || source.height;
+    const [w, h] = depthSize(sw, sh, long);
+    const px = pixels(source, w, h), n = w * h, input = new Float32Array(3 * n);
     for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) input[i + c * n] = (px[i * 4 + c] / 255 - MEAN[c]) / STD[c];
-    const t0 = performance.now();
-    const out = await this.session.run({ [this.session.inputNames[0]]: new this.ort.Tensor('float32', input, [1, 3, DSIZE, DSIZE]) });
-    this.lastMs = performance.now() - t0;
-    return { data: Float32Array.from(out[this.session.outputNames[0]].data), w: DSIZE, h: DSIZE };
+    const res = await ai.run('depth', { [info.inputNames[0]]: { data: input, dims: [1, 3, h, w] } });
+    const o = res.outputs[info.outputNames[0]], d = o.dims;
+    this.lastMs = res.ms;
+    return { data: o.data instanceof Float32Array ? o.data : Float32Array.from(o.data), w: d[d.length - 1], h: d[d.length - 2] };
   }
 }
 
-export class Inpainter extends Model {
-  constructor() { super(LAMA_URL); }
+export class Inpainter {
   // source: canvas; mask: Uint8Array (1 = fill) at mw×mh. Returns a 512×512 canvas with the holes filled.
   async fill(source, mask, mw, mh) {
-    await this.init();
+    const info = await ai.load('lama', LAMA_URL);
     const px = pixels(source, LSIZE, LSIZE), n = LSIZE * LSIZE;
     const img = new Float32Array(3 * n), m = new Float32Array(n);
     for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) img[i + c * n] = px[i * 4 + c] / 255;
@@ -63,11 +45,11 @@ export class Inpainter extends Model {
         m[y * LSIZE + x] = mask[sy * mw + sx] ? 1 : 0;
       }
     }
-    const t0 = performance.now();
-    const T = this.ort.Tensor;
-    const out = await this.session.run({ image: new T('float32', img, [1, 3, LSIZE, LSIZE]), mask: new T('float32', m, [1, 1, LSIZE, LSIZE]) });
-    this.lastMs = performance.now() - t0;
-    const o = out[this.session.outputNames[0]].data;
+    const res = await ai.run('lama', { image: { data: img, dims: [1, 3, LSIZE, LSIZE] }, mask: { data: m, dims: [1, 1, LSIZE, LSIZE] } });
+    this.lastMs = res.ms;
+    // Free the fill model's memory between photos (it is big); it reloads in a few seconds.
+    ai.release('lama').catch(() => {});
+    const o = res.outputs[info.outputNames[0]].data;
     const scale = maxOf(o) <= 2 ? 255 : 1;
     const c = document.createElement('canvas'); c.width = LSIZE; c.height = LSIZE;
     const g = c.getContext('2d'), id = g.createImageData(LSIZE, LSIZE);
@@ -208,7 +190,7 @@ export function toCanvas(bmp, maxSide = 2048) {
 
 // ---------- small image helpers ---------------------------------------------------------------
 
-function pixels(src, w, h) {
+export function pixels(src, w, h) {
   const c = document.createElement('canvas'); c.width = w; c.height = h;
   const g = c.getContext('2d', { willReadFrequently: true }); g.imageSmoothingQuality = 'high';
   g.drawImage(src, 0, 0, w, h);

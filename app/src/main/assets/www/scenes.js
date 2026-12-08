@@ -102,11 +102,12 @@ export class RoomScene {
 // that is cut out along the subject's outline. Leaning reveals real background, not smears.
 
 const photoVS = `
-uniform sampler2D uDepth; uniform vec4 uRect; uniform float uRange; uniform float uPop; uniform vec3 uE0; uniform float uZBias;
+uniform sampler2D uDepth; uniform sampler2D uDepth2; uniform float uMix;
+uniform vec4 uRect; uniform float uRange; uniform float uPop; uniform vec3 uE0; uniform float uZBias;
 varying vec2 vUv; varying float vD; varying vec3 vP;
 void main(){
   vUv = uv;
-  float d = texture2D(uDepth, uv).r;          // 0 = far, 1 = near
+  float d = mix(texture2D(uDepth, uv).r, texture2D(uDepth2, uv).r, uMix);   // 0 = far, 1 = near
   vD = d;
   float z = uRange * (d - (1.0 - uPop)) + uZBias;
   vec2 S = uRect.xy + (uv - 0.5) * uRect.zw;   // where this pixel sits on the screen
@@ -117,7 +118,8 @@ void main(){
   gl_Position = projectionMatrix * viewMatrix * W;
 }`;
 const photoFS = `
-uniform sampler2D uPhoto; uniform sampler2D uDepth; uniform sampler2D uAlpha;
+uniform sampler2D uPhoto; uniform sampler2D uDepth; uniform sampler2D uDepth2; uniform float uMix; uniform sampler2D uAlpha;
+float D(vec2 p){ return mix(texture2D(uDepth, p).r, texture2D(uDepth2, p).r, uMix); }
 uniform float uEdgeShade; uniform float uUseAlpha; uniform vec2 uTexel; uniform vec4 uRect; uniform float uRange;
 uniform vec3 uEye; uniform float uRelight; uniform float uShine;
 varying vec2 vUv; varying float vD; varying vec3 vP;
@@ -127,8 +129,8 @@ void main(){
   vec4 c = texture2D(uPhoto, vUv);
   // Surface normal from the depth map -> light it, so shape reads as you move.
   vec2 st = uTexel * 2.0;
-  float dl = texture2D(uDepth, vUv - vec2(st.x, 0.0)).r, dr = texture2D(uDepth, vUv + vec2(st.x, 0.0)).r;
-  float dd = texture2D(uDepth, vUv - vec2(0.0, st.y)).r, du = texture2D(uDepth, vUv + vec2(0.0, st.y)).r;
+  float dl = D(vUv - vec2(st.x, 0.0)), dr = D(vUv + vec2(st.x, 0.0));
+  float dd = D(vUv - vec2(0.0, st.y)), du = D(vUv + vec2(0.0, st.y));
   vec2 mm = 2.0 * st * uRect.zw;
   vec3 N = normalize(vec3(-(dr - dl) * uRange / mm.x, -(du - dd) * uRange / mm.y, 1.0));
   vec3 L = normalize(vec3(-0.35, 0.55, 0.75));
@@ -148,7 +150,7 @@ function makeMat(transparent) {
   return new THREE.ShaderMaterial({
     vertexShader: photoVS, fragmentShader: photoFS, transparent, depthWrite: true,
     uniforms: {
-      uPhoto: { value: null }, uDepth: { value: null }, uAlpha: { value: null }, uRect: { value: new THREE.Vector4() },
+      uPhoto: { value: null }, uDepth: { value: null }, uDepth2: { value: null }, uMix: { value: 0 }, uAlpha: { value: null }, uRect: { value: new THREE.Vector4() },
       uRange: { value: 90 }, uPop: { value: 0.35 }, uE0: { value: new THREE.Vector3(0, 0, 350) }, uZBias: { value: 0 },
       uEdgeShade: { value: 0.3 }, uUseAlpha: { value: 0 }, uTexel: { value: new THREE.Vector2(1 / 640, 1 / 640) },
       uEye: { value: new THREE.Vector3(0, 0, 350) }, uRelight: { value: 0.25 }, uShine: { value: 0.15 },
@@ -157,8 +159,8 @@ function makeMat(transparent) {
 }
 
 function dataTex(t) {
-  const half = new Uint16Array(t.data.length);
-  for (let i = 0; i < half.length; i++) half[i] = THREE.DataUtils.toHalfFloat(t.data[i]);
+  let half = t.data;
+  if (!(half instanceof Uint16Array)) { half = new Uint16Array(t.data.length); for (let i = 0; i < half.length; i++) half[i] = THREE.DataUtils.toHalfFloat(t.data[i]); }
   const dt = new THREE.DataTexture(half, t.w, t.h, THREE.RedFormat, THREE.HalfFloatType);
   dt.unpackAlignment = 2; dt.minFilter = THREE.LinearFilter; dt.magFilter = THREE.LinearFilter;
   dt.wrapS = dt.wrapT = THREE.ClampToEdgeWrapping; dt.needsUpdate = true;
@@ -197,7 +199,7 @@ export class PhotoScene {
   setSimple(canvas, depthTex, renderer) {
     this._reset(canvas.width / canvas.height);
     const u = this.fgMat.uniforms, p = this._own(photoTex(canvas, renderer)), d = this._own(dataTex(depthTex));
-    u.uPhoto.value = p; u.uDepth.value = d; u.uUseAlpha.value = 0; u.uAlpha.value = null;
+    u.uPhoto.value = p; u.uDepth.value = d; u.uDepth2.value = d; u.uMix.value = 0; u.uUseAlpha.value = 0; u.uAlpha.value = null;
     u.uTexel.value.set(1 / depthTex.w, 1 / depthTex.h);
     this.bg.visible = false; this.layered = false;
   }
@@ -208,19 +210,13 @@ export class PhotoScene {
     const fu = this.fgMat.uniforms, bu = this.bgMat.uniforms;
     const fgT = this._own(photoTex(fgCanvas, renderer)), bgT = this._own(photoTex(bgCanvas, renderer));
     const fgD = this._own(dataTex(L.fgD)), bgD = this._own(dataTex(L.bgD)), al = this._own(dataTex(L.alpha));
-    fu.uPhoto.value = fgT; fu.uDepth.value = fgD; fu.uAlpha.value = al; fu.uUseAlpha.value = 1; fu.uZBias.value = 0.4;
-    bu.uPhoto.value = bgT; bu.uDepth.value = bgD; bu.uUseAlpha.value = 0; bu.uZBias.value = 0;
+    fu.uPhoto.value = fgT; fu.uDepth.value = fgD; fu.uDepth2.value = fgD; fu.uMix.value = 0; fu.uAlpha.value = al; fu.uUseAlpha.value = 1; fu.uZBias.value = 0.4;
+    bu.uPhoto.value = bgT; bu.uDepth.value = bgD; bu.uDepth2.value = bgD; bu.uMix.value = 0; bu.uUseAlpha.value = 0; bu.uZBias.value = 0;
     fu.uTexel.value.set(1 / L.fgD.w, 1 / L.fgD.h); bu.uTexel.value.set(1 / L.bgD.w, 1 / L.bgD.h);
     this.bg.visible = true; this.layered = true;
   }
 
-  layout(W, H, S) {
-    const a = this.aspect, sa = W / H;
-    let w, h;
-    if ((S.fit === 'fill') === (a > sa)) { h = H; w = H * a; } else { w = W; h = W / a; }
-    const over = S.fit === 'fill' ? 1.06 : 1.0;   // a little overscan so edges don't show when you lean
-    for (const m of [this.fgMat, this.bgMat]) m.uniforms.uRect.value.set(0, 0, w * over, h * over);
-  }
+  layout(W, H, S) { layoutMats([this.fgMat, this.bgMat], this.aspect, W, H, S); }
 
   update(S, eye) {
     for (const m of [this.fgMat, this.bgMat]) {
@@ -229,5 +225,66 @@ export class PhotoScene {
       u.uEye.value.set(eye.x, eye.y, eye.z); u.uRelight.value = S.relight; u.uShine.value = S.relight * 0.6;
       u.uEdgeShade.value = this.layered ? 0.15 : 0.3;
     }
+  }
+}
+
+function layoutMats(mats, a, W, H, S) {
+  const sa = W / H;
+  let w, h;
+  if ((S.fit === 'fill') === (a > sa)) { h = H; w = H * a; } else { w = W; h = W / a; }
+  const over = S.fit === 'fill' ? 1.06 : 1.0;   // a little overscan so edges don't show when you lean
+  for (const m of mats) m.uniforms.uRect.value.set(0, 0, w * over, h * over);
+}
+
+// ---------- Video -> depth mesh (depth blended between keyframes every frame) --------------------
+
+export class VideoScene {
+  constructor() {
+    this.group = new THREE.Group();
+    this.mat = makeMat(false);
+    this.mesh = null; this.video = null; this.depth = null; this.aspect = 16 / 9; this.cur = -1;
+  }
+
+  set(video, depth) {
+    this.clear();
+    this.video = video; this.depth = depth;
+    this.aspect = video.videoWidth / video.videoHeight;
+    const vt = new THREE.VideoTexture(video);
+    vt.colorSpace = THREE.SRGBColorSpace; vt.minFilter = THREE.LinearFilter; vt.magFilter = THREE.LinearFilter; vt.generateMipmaps = false;
+    const mk = (data) => { const t = dataTex({ data: Uint16Array.from(data), w: depth.w, h: depth.h }); return t; };
+    this.tA = mk(depth.frames[0]); this.tB = mk(depth.frames[1 % depth.n]);
+    const u = this.mat.uniforms;
+    u.uPhoto.value = vt; u.uDepth.value = this.tA; u.uDepth2.value = this.tB; u.uMix.value = 0; u.uUseAlpha.value = 0;
+    u.uTexel.value.set(1 / depth.w, 1 / depth.h);
+    const segX = 256, segY = Math.max(2, Math.round(segX / this.aspect));
+    this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1, segX, segY), this.mat);
+    this.mesh.frustumCulled = false;
+    this.group.add(this.mesh);
+    this.vt = vt; this.cur = -1;
+  }
+
+  clear() {
+    if (this.mesh) { this.group.remove(this.mesh); this.mesh.geometry.dispose(); this.mesh = null; }
+    for (const t of [this.vt, this.tA, this.tB]) if (t) t.dispose();
+    if (this.video) { this.video.pause(); URL.revokeObjectURL(this.video.src); this.video.removeAttribute('src'); this.video.load(); }
+    this.video = null; this.depth = null;
+  }
+
+  layout(W, H, S) { if (this.mesh) layoutMats([this.mat], this.aspect, W, H, S); }
+
+  update(S, eye) {
+    if (!this.mesh) return;
+    const d = this.depth, f = Math.max(0, this.video.currentTime) * d.fps;
+    let i0 = Math.floor(f) % d.n; const i1 = (i0 + 1) % d.n;
+    if (i0 !== this.cur) {
+      this.tA.image.data.set(d.frames[i0]); this.tA.needsUpdate = true;
+      this.tB.image.data.set(d.frames[i1]); this.tB.needsUpdate = true;
+      this.cur = i0;
+    }
+    const u = this.mat.uniforms;
+    u.uMix.value = f - Math.floor(f);
+    u.uRange.value = S.depth; u.uPop.value = S.pop; u.uE0.value.set(0, 0, S.viewDist);
+    u.uEye.value.set(eye.x, eye.y, eye.z); u.uRelight.value = S.relight * 0.6; u.uShine.value = S.relight * 0.3;
+    u.uEdgeShade.value = 0.3;
   }
 }
