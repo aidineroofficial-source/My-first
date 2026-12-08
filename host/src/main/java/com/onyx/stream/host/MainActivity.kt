@@ -22,6 +22,7 @@ import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import com.onyx.stream.common.Proto
 import java.net.DatagramPacket
@@ -35,11 +36,13 @@ class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var foundBox: LinearLayout
     private lateinit var startBtn: Button
-    private lateinit var q1080: RadioButton
-    private lateinit var q720: RadioButton
-    private lateinit var b10: RadioButton
-    private lateinit var b20: RadioButton
-    private lateinit var b35: RadioButton
+    private lateinit var codecSel: Choice
+    private lateinit var resSel: Choice
+    private lateinit var fpsSel: Choice
+    private lateinit var modeSel: Choice
+    private lateinit var bitrateBar: Slider
+    private lateinit var fecBar: Slider
+    private lateinit var pacingBox: CheckBox
     private lateinit var audioBox: CheckBox
     private val found = LinkedHashMap<String, String>()
 
@@ -84,16 +87,22 @@ class MainActivity : Activity() {
         }
         col.addView(ipField)
 
-        col.addView(label("Picture", 16f, true))
-        q1080 = radio("1080p — sharpest"); q720 = radio("720p — lightest on Wi-Fi")
-        col.addView(group(q1080, q720))
-        if (prefs.getInt("q", 1080) == 720) q720.isChecked = true else q1080.isChecked = true
+        codecSel = Choice("Codec", listOf("H.264" to 0, "HEVC (sharper per Mbps, recommended for Fire TV 4K Max)" to 1), prefs.getInt("codec", 1))
+        resSel = Choice("Resolution", listOf("720p" to 720, "1080p" to 1080, "1440p (HEVC only)" to 1440, "Native phone resolution (HEVC only)" to 0), prefs.getInt("res", 1080))
+        fpsSel = Choice("Frame rate", listOf("60 fps" to 60, "90 fps" to 90, "120 fps (lowest latency)" to 120), prefs.getInt("fps", 60))
+        bitrateBar = Slider("Bitrate", "Mbps", 5, 150, 5, prefs.getInt("br", 40))
+        fecBar = Slider("Error correction (FEC)", "% extra packets", 0, 50, 5, prefs.getInt("fec", 20))
+        modeSel = Choice("TV frame pacing", listOf(
+            "Lowest latency (show each frame instantly)" to 0,
+            "Balanced (sync to TV refresh, newest frame)" to 1,
+            "Smoothest (tiny buffer, perfectly even motion)" to 2), prefs.getInt("tvMode", 1))
+        for (v in listOf(codecSel, resSel, fpsSel, bitrateBar, fecBar, modeSel)) col.addView(v.view)
 
-        col.addView(label("Bitrate", 16f, true))
-        b10 = radio("10 Mbps"); b20 = radio("20 Mbps (recommended)"); b35 = radio("35 Mbps")
-        col.addView(group(b10, b20, b35))
-        when (prefs.getInt("br", 20)) { 10 -> b10.isChecked = true; 35 -> b35.isChecked = true; else -> b20.isChecked = true }
-
+        pacingBox = CheckBox(this).apply {
+            text = "Packet pacing (smooths Wi-Fi bursts)"; setTextColor(Color.WHITE)
+            isChecked = prefs.getBoolean("pacing", true)
+        }
+        col.addView(pacingBox)
         audioBox = CheckBox(this).apply {
             text = "Send game sound to the TV"; setTextColor(Color.WHITE)
             isChecked = prefs.getBoolean("audio", true)
@@ -115,8 +124,49 @@ class MainActivity : Activity() {
         ui.post(tick)
     }
 
-    private fun radio(t: String) = RadioButton(this).apply { text = t; setTextColor(Color.WHITE); id = View.generateViewId() }
-    private fun group(vararg r: RadioButton) = RadioGroup(this).apply { r.forEach { addView(it) } }
+    private inner class Choice(title: String, opts: List<Pair<String, Int>>, selected: Int) {
+        val view = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+        private val buttons = ArrayList<Pair<RadioButton, Int>>()
+        init {
+            view.addView(TextView(this@MainActivity).apply {
+                text = title; textSize = 16f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, dp(14), 0, dp(4))
+            })
+            val g = RadioGroup(this@MainActivity)
+            for ((t, v) in opts) {
+                val r = RadioButton(this@MainActivity).apply { text = t; setTextColor(Color.WHITE); id = View.generateViewId() }
+                g.addView(r); buttons.add(r to v)
+            }
+            (buttons.firstOrNull { it.second == selected } ?: buttons[0]).first.isChecked = true
+            view.addView(g)
+        }
+        val value: Int get() = (buttons.firstOrNull { it.first.isChecked } ?: buttons[0]).second
+    }
+
+    private inner class Slider(val title: String, val unit: String, val lo: Int, hi: Int, val step: Int, start: Int) {
+        val view = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+        private val label = TextView(this@MainActivity).apply {
+            textSize = 16f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(14), 0, dp(4))
+        }
+        private val steps = (hi - lo) / step
+        private val startStep = (start.coerceIn(lo, hi) - lo) / step
+        private val bar = SeekBar(this@MainActivity).apply {
+            max = steps
+            progress = startStep
+        }
+        init {
+            update()
+            bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) { update() }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+            view.addView(label); view.addView(bar)
+        }
+        private fun update() { label.text = "$title: $value $unit" }
+        val value: Int get() = lo + bar.progress * step
+    }
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     private val tick = object : Runnable {
@@ -186,8 +236,13 @@ class MainActivity : Activity() {
         if (ip.isEmpty()) { statusText.text = "Pick your TV above or type its address."; return }
         getPreferences(MODE_PRIVATE).edit()
             .putString("ip", ip)
-            .putInt("q", if (q720.isChecked) 720 else 1080)
-            .putInt("br", if (b10.isChecked) 10 else if (b35.isChecked) 35 else 20)
+            .putInt("codec", codecSel.value)
+            .putInt("res", resSel.value)
+            .putInt("fps", fpsSel.value)
+            .putInt("br", bitrateBar.value)
+            .putInt("fec", fecBar.value)
+            .putInt("tvMode", modeSel.value)
+            .putBoolean("pacing", pacingBox.isChecked)
             .putBoolean("audio", audioBox.isChecked)
             .apply()
 
@@ -217,14 +272,21 @@ class MainActivity : Activity() {
         if (requestCode != 2) return
         if (resultCode != RESULT_OK || data == null) { statusText.text = "Screen capture wasn't allowed."; return }
         val p = getPreferences(MODE_PRIVATE)
-        val is720 = p.getInt("q", 1080) == 720
+        val res = p.getInt("res", 1080)
+        val (bw, bh) = when (res) { 720 -> 1280 to 720; 1440 -> 2560 to 1440; else -> 1920 to 1080 }
         val i = Intent(this, StreamService::class.java)
             .putExtra("code", resultCode)
             .putExtra("data", data)
             .putExtra("ip", p.getString("ip", ""))
-            .putExtra("maxW", if (is720) 1280 else 1920)
-            .putExtra("maxH", if (is720) 720 else 1080)
-            .putExtra("bitrate", p.getInt("br", 20) * 1_000_000)
+            .putExtra("maxW", bw)
+            .putExtra("maxH", bh)
+            .putExtra("native", res == 0)
+            .putExtra("hevc", p.getInt("codec", 1) == 1)
+            .putExtra("fps", p.getInt("fps", 60))
+            .putExtra("bitrate", p.getInt("br", 40) * 1_000_000)
+            .putExtra("fec", p.getInt("fec", 20))
+            .putExtra("tvMode", p.getInt("tvMode", 1))
+            .putExtra("pacing", p.getBoolean("pacing", true))
             .putExtra("audio", p.getBoolean("audio", true))
         startForegroundService(i)
         statusText.text = "Starting… now switch to your game."

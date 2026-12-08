@@ -33,6 +33,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.view.Display
 import com.onyx.stream.common.Proto
+import com.onyx.stream.common.ReedSolomon
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -75,6 +76,14 @@ class StreamService : Service() {
     private var bitrate = 20_000_000
     private var audio = true
     private var ip = ""
+    private var hevc = false
+    private var fps = 60
+    private var fecPct = 20
+    private var pacing = true
+    private var paceMbps = 300
+    private var tvMode = 1
+    private var nativeRes = false
+    @Volatile private var audioSock: DatagramSocket? = null
     private val threads = ArrayList<Thread>()
     private val wifiLocks = ArrayList<WifiManager.WifiLock>()
     private var displayListener: DisplayManager.DisplayListener? = null
@@ -95,6 +104,14 @@ class StreamService : Service() {
         maxW = intent.getIntExtra("maxW", 1920)
         maxH = intent.getIntExtra("maxH", 1080)
         bitrate = intent.getIntExtra("bitrate", 20_000_000)
+        hevc = intent.getBooleanExtra("hevc", false)
+        fps = intent.getIntExtra("fps", 60)
+        fecPct = intent.getIntExtra("fec", 20)
+        pacing = intent.getBooleanExtra("pacing", true)
+        tvMode = intent.getIntExtra("tvMode", 1)
+        nativeRes = intent.getBooleanExtra("native", false)
+        // H.264 on TV chips tops out around 1080p; bigger pictures need HEVC.
+        if (!hevc && (maxW > 1920 || maxH > 1080 || nativeRes)) { maxW = 1920; maxH = 1080; nativeRes = false }
         audio = intent.getBooleanExtra("audio", true) &&
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
@@ -114,9 +131,13 @@ class StreamService : Service() {
         try {
             dest = InetSocketAddress(InetAddress.getByName(ip), Proto.VIDEO_PORT)
             sock = DatagramSocket().apply {
-                sendBufferSize = 4 shl 20
+                sendBufferSize = 8 shl 20
                 receiveBufferSize = 1 shl 20
                 soTimeout = 500
+                try { trafficClass = Proto.TOS_VIDEO } catch (_: Exception) {}
+            }
+            audioSock = DatagramSocket().apply {
+                try { trafficClass = Proto.TOS_AUDIO } catch (_: Exception) {}
             }
         } catch (e: Exception) {
             status = "Bad TV address: $ip"
@@ -183,7 +204,7 @@ class StreamService : Service() {
         val pt = Point()
         @Suppress("DEPRECATION") d.getRealSize(pt)
         // Fit inside the chosen box (TV decoders are happiest at <=1920x1080 for H.264).
-        val s = min(min(maxW.toFloat() / pt.x, maxH.toFloat() / pt.y), 1f)
+        val s = if (nativeRes) 1f else min(min(maxW.toFloat() / pt.x, maxH.toFloat() / pt.y), 1f)
         val w = max(16, ((pt.x * s).toInt() / 16) * 16)
         val h = max(16, ((pt.y * s).toInt() / 16) * 16)
         return w to h
@@ -206,26 +227,35 @@ class StreamService : Service() {
 
     // ---------- video ----------
 
+    private val mime get() = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+
     private fun encoderFormat(w: Int, h: Int, extras: Boolean): MediaFormat {
-        val f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
+        val f = MediaFormat.createVideoFormat(mime, w, h)
         f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
         f.setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-        f.setInteger(MediaFormat.KEY_FRAME_RATE, 60)
-        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10)          // keyframes on demand instead
+        f.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+        f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10)            // keyframes on demand instead
         f.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000) // keep frames coming on still screens
+        f.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())   // cap capture rate to chosen fps
         if (extras) {
-            f.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-            f.setInteger(MediaFormat.KEY_PRIORITY, 0)                // realtime
-            f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)            // no reordering delay
+            f.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) // like Sunshine
+            f.setInteger(MediaFormat.KEY_PRIORITY, 0)                  // realtime
+            f.setInteger(MediaFormat.KEY_OPERATING_RATE, fps)          // clock the encoder up
+            f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)              // no reordering delay
+            f.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
             if (Build.VERSION.SDK_INT >= 30) f.setInteger(MediaFormat.KEY_LATENCY, 1)
-            f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
-            f.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42)
+            if (hevc) {
+                f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+            } else {
+                f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                f.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42)
+            }
         }
         return f
     }
 
     private fun makeEncoder(w: Int, h: Int): MediaCodec {
-        val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val c = MediaCodec.createEncoderByType(mime)
         try {
             c.configure(encoderFormat(w, h, true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (e: Exception) {
@@ -290,6 +320,10 @@ class StreamService : Service() {
         }
     }
 
+    /**
+     * Split the frame into 1200-byte shards, group them into FEC blocks (<=200 data shards),
+     * add Reed-Solomon parity (fecPct %), then send with Sunshine-style 1 ms pacing groups.
+     */
     private fun sendFrame(data: ByteArray, key: Boolean, csd: ByteArray?, w: Int, h: Int) {
         val payload = if (key) {
             val c = csd ?: ByteArray(0)
@@ -297,24 +331,73 @@ class StreamService : Service() {
             ByteBuffer.wrap(out).putInt(c.size).put(c).put(data)
             out
         } else data
-        val count = (payload.size + Proto.MAX_PAYLOAD - 1) / Proto.MAX_PAYLOAD
-        if (count == 0) return
+        if (payload.isEmpty()) return
+        val S = Proto.SHARD
+        val totalData = (payload.size + S - 1) / S
+        val maxK = if (fecPct > 0) min(Proto.MAX_K, 255 * 100 / (100 + fecPct)) else Proto.MAX_K
+        val blocks = (totalData + maxK - 1) / maxK
+        if (blocks > 255) return
         val id = frameId++
-        val pkts = Array(count) { i ->
-            val off = i * Proto.MAX_PAYLOAD
-            val len = min(Proto.MAX_PAYLOAD, payload.size - off)
-            val p = ByteArray(Proto.VIDEO_HDR + len)
-            Proto.header(p, Proto.T_VIDEO, if (key) Proto.F_KEY else 0)
-            ByteBuffer.wrap(p).apply {
-                position(4)
-                putInt(id); putShort(i.toShort()); putShort(count.toShort())
-                putShort(w.toShort()); putShort(h.toShort())
-                put(payload, off, len)
-            }
-            p
+        val flags = (if (key) Proto.F_KEY else 0) or (if (hevc) Proto.F_HEVC else 0) or (tvMode shl 2)
+
+        // Work out each block's size first so every packet can carry the frame's total count.
+        val ks = IntArray(blocks); val ms = IntArray(blocks)
+        var left = totalData
+        for (bI in 0 until blocks) {
+            val k = (left + (blocks - bI) - 1) / (blocks - bI)   // spread evenly
+            ks[bI] = k; left -= k
+            ms[bI] = if (fecPct > 0) max(1, (k * fecPct + 99) / 100) else 0
         }
-        history[id and 255] = pkts
-        for (p in pkts) send(p, dest)
+        val gCount = ks.sum() + ms.sum()
+        val pkts = ArrayList<ByteArray>(gCount)
+        var shardStart = 0
+        for (bI in 0 until blocks) {
+            val k = ks[bI]; val m = ms[bI]
+            val offset = shardStart * S
+            val dataShards = Array(k) { i ->
+                val off = offset + i * S
+                val sh = ByteArray(S)
+                System.arraycopy(payload, off, sh, 0, min(S, payload.size - off))
+                sh
+            }
+            val parity = if (m > 0) ReedSolomon.encode(dataShards, m) else emptyArray()
+            for (sI in 0 until k + m) {
+                val body = if (sI < k) dataShards[sI] else parity[sI - k]
+                val p = ByteArray(Proto.VIDEO_HDR + S)
+                Proto.header(p, Proto.T_VIDEO, flags)
+                ByteBuffer.wrap(p).apply {
+                    position(4)
+                    putInt(id)
+                    putShort(pkts.size.toShort()); putShort(gCount.toShort())
+                    put(bI.toByte()); put(blocks.toByte())
+                    putShort(k.toShort()); putShort(m.toShort()); putShort(sI.toShort())
+                    putShort(w.toShort()); putShort(h.toShort())
+                    putInt(payload.size); putInt(offset)
+                    put(body)
+                }
+                pkts.add(p)
+            }
+            shardStart += k
+        }
+        val arr = pkts.toTypedArray()
+        history[id and 255] = arr
+        sendPaced(arr)
+    }
+
+    /** Sunshine-style pacing: send in 1 ms groups so the Wi-Fi isn't hit with one huge burst. */
+    private fun sendPaced(arr: Array<ByteArray>) {
+        if (!pacing) { for (p in arr) send(p, dest); return }
+        val perMs = max(1, (paceMbps * 1_000_000L / 8 / 1000 / (Proto.VIDEO_HDR + Proto.SHARD)).toInt())
+        val start = System.nanoTime()
+        for (i in arr.indices) {
+            send(arr[i], dest)
+            val n = i + 1
+            if (n % perMs == 0 && n < arr.size) {
+                val target = start + (n / perMs) * 1_000_000L
+                var now = System.nanoTime()
+                while (now < target) { java.util.concurrent.locks.LockSupport.parkNanos(target - now); now = System.nanoTime() }
+            }
+        }
     }
 
     private fun send(p: ByteArray, to: java.net.SocketAddress) {
@@ -345,7 +428,7 @@ class StreamService : Service() {
                     val fid = bb.getInt(4)
                     val n = bb.getShort(8).toInt() and 0xFFFF
                     val pkts = history[fid and 255] ?: continue
-                    if (ByteBuffer.wrap(pkts[0]).getInt(4) != fid) continue
+                    if (pkts.isEmpty() || ByteBuffer.wrap(pkts[0]).getInt(4) != fid) continue
                     if (n == Proto.NACK_ALL) {
                         for (p in pkts) send(p, dest)
                     } else {
@@ -401,7 +484,7 @@ class StreamService : Service() {
                 if (n == 0) continue
                 ByteBuffer.wrap(pkt).putInt(4, seq++)
                 try {
-                    sock?.send(DatagramPacket(pkt, Proto.AUDIO_HDR + n, dest))
+                    audioSock?.send(DatagramPacket(pkt, Proto.AUDIO_HDR + n, dest))
                     bytesSent.addAndGet((Proto.AUDIO_HDR + n).toLong())
                 } catch (_: Exception) {}
             }
@@ -422,7 +505,8 @@ class StreamService : Service() {
             lastBytes = b
             val tv = if (SystemClock.uptimeMillis() - lastContact < 3000) "TV connected"
                      else "TV not answering — is Onyx Stream TV open on it?"
-            status = "Streaming to $ip\n${curW}x$curH · 60 fps · %.1f Mbps\n$tv".format(mbps)
+            val codec = if (hevc) "HEVC" else "H.264"
+            status = "Streaming to $ip\n${curW}x$curH · $fps fps · $codec · %.1f Mbps · FEC $fecPct%%\n$tv".format(mbps)
             main.postDelayed(this, 1000)
         }
     }
@@ -439,6 +523,7 @@ class StreamService : Service() {
         try { vd?.release() } catch (_: Exception) {}
         try { projection?.stop() } catch (_: Exception) {}
         sock?.close(); sock = null
+        audioSock?.close(); audioSock = null
         for (l in wifiLocks) try { l.release() } catch (_: Exception) {}
         status = "Not streaming"
         super.onDestroy()

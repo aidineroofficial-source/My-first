@@ -102,8 +102,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             val fps = engine.shown.getAndSet(0)
             stats.visibility = if (showStats && live) View.VISIBLE else View.GONE
             val rtt = if (engine.rttMs < 0) "—" else "%.0f".format(engine.rttMs)
-            stats.text = "%dx%d  %d fps  %.1f Mbps\nping %s ms  decode %.0f ms  drops %d".format(
-                engine.videoW, engine.videoH, fps, mbps, rtt, engine.decodeMs, engine.drops.get())
+            val modeName = when (engine.mode) { 0 -> "lowest-latency"; 2 -> "smoothest"; else -> "balanced" }
+            stats.text = "%dx%d %s  %d fps  %.1f Mbps  %s\nping %s ms  decode %.0f ms  FEC fixed %d  drops %d".format(
+                engine.videoW, engine.videoH, if (engine.hevc) "HEVC" else "H.264", fps, mbps, modeName,
+                rtt, engine.decodeMs, engine.fecFixed.get(), engine.drops.get())
             ui.postDelayed(this, 1000)
         }
     }

@@ -9,9 +9,15 @@ object Proto {
     const val VIDEO_PORT = 48100      // receiver listens here for video/audio
     const val DISCOVERY_PORT = 48101  // receiver broadcasts beacons here
 
-    const val VIDEO_HDR = 16   // magic(2) type(1) flags(1) frameId(4) idx(2) count(2) w(2) h(2)
+    /**
+     * Video packet header (32 bytes):
+     * 0 magic(2) 2 type(1) 3 flags(1) 4 frameId(4) 8 gIdx(2) 10 gCount(2)
+     * 12 blockIdx(1) 13 blockCount(1) 14 k(2) 16 m(2) 18 shard(2) 20 w(2) 22 h(2)
+     * 24 frameLen(4) 28 blockOffset(4)   then exactly SHARD bytes of payload.
+     */
+    const val VIDEO_HDR = 32
+    const val SHARD = 1200
     const val AUDIO_HDR = 8    // magic(2) type(1) flags(1) seq(4)
-    const val MAX_PAYLOAD = 1200
 
     const val T_VIDEO = 1
     const val T_AUDIO = 2
@@ -23,6 +29,14 @@ object Proto {
     const val T_BEACON = 8 // rx broadcast: name (utf-8) from byte 4
 
     const val F_KEY = 1
+    const val F_HEVC = 2
+    /** flags bits 2-3: TV frame pacing. 0 lowest latency, 1 balanced, 2 smoothest */
+    fun pacingOf(flags: Int) = (flags shr 2) and 3
+    const val MAX_K = 200
+
+    /** DSCP marks so Wi-Fi (WMM) puts our traffic in the fast queues, like Sunshine's dscp_tagging. */
+    const val TOS_VIDEO = 0x88 // AF41 -> video queue
+    const val TOS_AUDIO = 0xC0 // CS6  -> voice queue
     const val NACK_ALL = 0xFFFF
 
     const val SAMPLE_RATE = 48000
