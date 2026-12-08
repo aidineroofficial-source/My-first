@@ -112,8 +112,9 @@ void main(){
   vec2 S = uRect.xy + (uv - 0.5) * uRect.zw;   // where this pixel sits on the screen
   float t = (uE0.z - z) / uE0.z;               // keep the photo untouched from the home eye position
   vec3 P = vec3(uE0.xy + (S - uE0.xy) * t, z);
-  vP = P;
-  gl_Position = projectionMatrix * viewMatrix * vec4(P, 1.0);
+  vec4 W = modelMatrix * vec4(P, 1.0);         // includes zoom (scene moved toward/away from you)
+  vP = W.xyz;
+  gl_Position = projectionMatrix * viewMatrix * W;
 }`;
 const photoFS = `
 uniform sampler2D uPhoto; uniform sampler2D uDepth; uniform sampler2D uAlpha;

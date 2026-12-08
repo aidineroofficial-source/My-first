@@ -18,6 +18,8 @@
   <span id="stats"></span>
 </div>
 
+<button id="recBtn" class="idle" aria-label="Record motion loop"><i></i><span>Rec</span></button>
+
 <button id="menuBtn" aria-label="Menu">
   <svg viewBox="0 0 24 24" width="22" height="22"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
 </button>
@@ -43,6 +45,17 @@
   </div>
 
   <div id="sliders"></div>
+
+  <div class="label">Motion loop</div>
+  <div class="loopBtns" id="loopBtns">
+    <button data-v="saved" id="playSaved">My recording</button>
+    <button data-v="orbit">Orbit</button>
+    <button data-v="sway">Sway</button>
+    <button data-v="dolly">Zoom in/out</button>
+    <button data-v="orbitDolly">Orbit + zoom</button>
+  </div>
+  <p class="hint">Tap <b>Rec</b>, move your head (and pinch to zoom), tap again — it replays as a seamless loop.</p>
+  <div id="loopSliders"></div>
 
   <div class="toggles" id="toggles"></div>
 

@@ -6,6 +6,7 @@ import * as THREE from './lib/three.module.js';
 import { HeadTracker } from './tracking.js';
 import { DepthEstimator, Inpainter, depthFromImage, prepareDepth, buildLayers, compositeFill, toTex, loadBitmap, toCanvas } from './depth.js';
 import { RoomScene, PhotoScene } from './scenes.js';
+import { MotionLoop } from './loop.js';
 
 // ---------- Settings --------------------------------------------------------------------------
 
@@ -14,6 +15,7 @@ const DEFAULTS = {
   depth: 110, pop: 0.3, boost: 1.0, smoothing: 0.45, predict: 1.0, relight: 0.25,
   fit: 'fill', showCam: false, showStats: false, layers: true, frame: true, gyroAssist: true, camLatency: 60,
   viewDist: 350, fov: 84, ipd: 63, camOffset: 72, invertX: false, invertY: false,
+  zoom: 0, loopSpeed: 1, loopSmooth: 0.5, loopAmp: 60, loopZoom: 70,
 };
 const S = Object.assign({}, DEFAULTS, readStore());
 function readStore() { try { return JSON.parse(localStorage.getItem('onyxDepth') || '{}'); } catch { return {}; } }
@@ -85,16 +87,57 @@ async function setTrack(mode) {
   }
 }
 
-// Touch mode: drag to move a virtual eye.
-let drag = null;
-canvas.addEventListener('pointerdown', (e) => { if (S.track !== 'touch') return; drag = { x: e.clientX, y: e.clientY, ox: tracker.touch.x, oy: tracker.touch.y }; tracker.touch.active = true; });
+// Gestures: one finger drags the virtual eye (Touch mode); two fingers pinch to zoom the depth
+// (the whole scene moves toward / away from you behind the glass); double-tap resets zoom.
+let drag = null, pinch = null, lastTap = 0;
+const pts = new Map();
+const zoomMax = () => S.viewDist * 0.55;
+canvas.addEventListener('pointerdown', (e) => {
+  pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pts.size === 2) {
+    const [a, b] = [...pts.values()];
+    pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), z: S.zoom }; drag = null; tracker.touch.active = false;
+    return;
+  }
+  const now = performance.now();
+  if (now - lastTap < 300) { S.zoom = 0; save(); syncUI(); toast('Zoom reset'); }
+  lastTap = now;
+  if (S.track === 'touch') { drag = { x: e.clientX, y: e.clientY, ox: tracker.touch.x, oy: tracker.touch.y }; tracker.touch.active = true; }
+});
 window.addEventListener('pointermove', (e) => {
+  if (pts.has(e.pointerId)) pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pinch && pts.size >= 2) {
+    const [a, b] = [...pts.values()];
+    const r = Math.hypot(a.x - b.x, a.y - b.y) / Math.max(1, pinch.d);
+    S.zoom = Math.max(-300, Math.min(zoomMax(), pinch.z + 160 * Math.log(r)));
+    return;
+  }
   if (!drag) return;
   const k = 300 / Math.min(innerWidth, innerHeight);
   tracker.touch.x = drag.ox + (e.clientX - drag.x) * k;
   tracker.touch.y = drag.oy - (e.clientY - drag.y) * k;
 });
-window.addEventListener('pointerup', () => { drag = null; tracker.touch.active = false; });
+const endPtr = (e) => {
+  pts.delete(e.pointerId);
+  if (pinch && pts.size < 2) { pinch = null; save(); syncUI(); }
+  if (pts.size === 0) { drag = null; tracker.touch.active = false; }
+};
+window.addEventListener('pointerup', endPtr);
+window.addEventListener('pointercancel', endPtr);
+
+// ---------- Motion loop ------------------------------------------------------------------------
+
+const loop = new MotionLoop();
+function recTap() {
+  const now = performance.now();
+  if (loop.state === 'idle') { loop.startRecording(now); toast('Recording — move your head (or pinch). Tap again to loop it.'); }
+  else if (loop.state === 'rec') {
+    if (loop.stopRecording(now, S.loopSmooth)) toast(`Looping ${(loop.curve.T / 1000).toFixed(1)} s — tap to stop`);
+    else toast('Too short — record at least 1 second');
+  } else { loop.stop(); toast('Live'); }
+  syncUI();
+}
+function playPreset(name) { loop.preset(name, S, performance.now()); panel.classList.add('hidden'); syncUI(); }
 
 // ---------- Photos ------------------------------------------------------------------------------
 
@@ -182,6 +225,13 @@ const SLIDERS = [
   { k: 'relight', label: 'Relight', min: 0, max: 1, step: 0.01, fmt: (v) => Math.round(v * 100) + '%', photo: true },
   { k: 'boost', label: 'Parallax boost', min: 1, max: 3, step: 0.05, fmt: (v) => v.toFixed(2) + '×' },
   { k: 'smoothing', label: 'Smoothing', min: 0, max: 1, step: 0.01, fmt: (v) => Math.round(v * 100) + '%', after: () => tracker.applySmoothing() },
+  { k: 'zoom', label: 'Zoom (pinch)', min: -300, max: 190, step: 1, fmt: (v) => (v > 0 ? '+' : '') + Math.round(v) + ' mm' },
+];
+const LOOP_SLIDERS = [
+  { k: 'loopSpeed', label: 'Loop speed', min: 0.25, max: 2.5, step: 0.05, fmt: (v) => v.toFixed(2) + '×' },
+  { k: 'loopSmooth', label: 'Loop smoothness', min: 0, max: 1, step: 0.01, fmt: (v) => Math.round(v * 100) + '%', after: () => loop.refit(S.loopSmooth) },
+  { k: 'loopAmp', label: 'Preset sway size', min: 10, max: 160, step: 1, fmt: (v) => v + ' mm' },
+  { k: 'loopZoom', label: 'Preset zoom depth', min: 10, max: 180, step: 1, fmt: (v) => v + ' mm' },
 ];
 const ADV = [
   { k: 'fov', label: 'Front camera FOV', min: 55, max: 110, step: 1, fmt: (v) => v + '°' },
@@ -222,7 +272,7 @@ function buildToggles(host, list) {
     t.el = b; host.appendChild(b);
   }
 }
-buildSliders($('sliders'), SLIDERS); buildSliders($('advSliders'), ADV);
+buildSliders($('sliders'), SLIDERS); buildSliders($('advSliders'), ADV); buildSliders($('loopSliders'), LOOP_SLIDERS);
 buildToggles($('toggles'), TOGGLES); buildToggles($('advToggles'), ADV_TOGGLES);
 
 function syncUI() {
@@ -231,7 +281,9 @@ function syncUI() {
   $('photoBtns').style.display = S.scene === 'photo' ? 'flex' : 'none';
   for (const el of document.querySelectorAll('[data-photo]')) el.style.display = S.scene === 'photo' ? '' : 'none';
   for (const t of [...TOGGLES, ...ADV_TOGGLES]) t.el.classList.toggle('on', t.on());
-  for (const s of [...SLIDERS, ...ADV]) s.sync && s.sync();
+  for (const s of [...SLIDERS, ...ADV, ...LOOP_SLIDERS]) s.sync && s.sync();
+  const rb = $('recBtn'); rb.className = loop.state; rb.querySelector('span').textContent = loop.state === 'rec' ? 'Stop' : loop.state === 'play' ? 'Live' : 'Rec';
+  $('playSaved').disabled = !(loop.curve && loop.curve.kind === 'recorded');
   $('cam').classList.toggle('show', S.showCam && S.track === 'face');
   $('stats').style.display = S.showStats ? '' : 'none';
   $('frameFx').classList.toggle('show', S.frame);
@@ -244,6 +296,13 @@ $('sampleBtn').addEventListener('click', loadSample);
 $('recenterBtn').addEventListener('click', () => { tracker.recenter(); save(); syncUI(); toast('Recentered'); });
 $('closeBtn').addEventListener('click', () => panel.classList.add('hidden'));
 $('menuBtn').addEventListener('click', () => panel.classList.toggle('hidden'));
+$('recBtn').addEventListener('click', recTap);
+$('loopBtns').addEventListener('click', (e) => {
+  const v = e.target.dataset.v; if (!v) return;
+  if (v === 'saved') { loop.load(); if (loop.curve) { loop.play(performance.now()); panel.classList.add('hidden'); } }
+  else playPreset(v);
+  syncUI();
+});
 
 // Android back button: close the menu first.
 window.onyxBack = () => { if (!panel.classList.contains('hidden')) { panel.classList.add('hidden'); return true; } return false; };
@@ -258,7 +317,17 @@ const dot = $('dot'), statusEl = $('status'), statsEl = $('stats');
 let frames = 0, fpsT = performance.now(), fps = 0;
 
 function frame(now) {
-  const eye = tracker.update(now, SCREEN);
+  const live = tracker.update(now, SCREEN);
+  let eye = { x: live.x, y: live.y, z: live.z }, zoom = S.zoom;
+  if (loop.state === 'rec') loop.addSample(now, eye, zoom);
+  if (loop.state === 'play' && loop.curve) {
+    const p = loop.eval(now, S.loopSpeed);
+    eye = { x: p.x, y: p.y, z: Math.max(120, p.z) }; zoom = p.zoom;
+  }
+  // Zoom = move the whole scene toward/away from you, so depth parallax grows/shrinks naturally.
+  zoom = Math.max(-300, Math.min(eye.z * 0.55, zoom));
+  room.group.position.z = zoom; photo.group.position.z = zoom;
+  room.group.updateMatrixWorld(); photo.group.updateMatrixWorld();
   applyOffAxis(eye);
   if (room.group.visible) room.update(now);
   if (photo.group.visible) photo.update(S, eye);
@@ -267,7 +336,9 @@ function frame(now) {
   frames++;
   if (now - fpsT > 500) {
     fps = Math.round(frames * 1000 / (now - fpsT)); frames = 0; fpsT = now;
-    statusEl.textContent = tracker.status + (enhanceMsg ? ' · ' + enhanceMsg : '');
+    const lp = loop.state === 'rec' ? `● REC ${loop.recSeconds.toFixed(1)} s` : loop.state === 'play' ? `▶ Loop (${loop.curve.kind === 'recorded' ? 'your motion' : loop.curve.kind})` : '';
+    statusEl.textContent = (lp || tracker.status) + (enhanceMsg ? ' · ' + enhanceMsg : '');
+    if (loop.state === 'rec') $('recBtn').querySelector('span').textContent = loop.recSeconds.toFixed(0) + 's';
     dot.className = tracker.tracked ? 'on' : (S.track === 'face' ? 'warn' : '');
     if (S.showStats) statsEl.textContent = `${fps} fps · eye ${eye.x.toFixed(0)}, ${eye.y.toFixed(0)}, ${eye.z.toFixed(0)} mm · screen ${SCREEN.W.toFixed(0)}×${SCREEN.H.toFixed(0)} mm`;
   }
@@ -277,7 +348,7 @@ function frame(now) {
 // ---------- Start --------------------------------------------------------------------------------
 
 // Test hook (used by automated checks; harmless on the phone).
-window.__onyx = { S, tracker, setScene, setTrack, loadSample, loadPhotoFile, estimator, inpainter, photo, room, SCREEN: () => SCREEN, enh: () => enhanceMsg };
+window.__onyx = { S, tracker, loop, recTap, playPreset, setScene, setTrack, loadSample, loadPhotoFile, estimator, inpainter, photo, room, SCREEN: () => SCREEN, enh: () => enhanceMsg };
 
 resize();
 syncUI();
