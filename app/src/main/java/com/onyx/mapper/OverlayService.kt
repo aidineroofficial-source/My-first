@@ -408,6 +408,15 @@ class OverlayService : Service() {
         pn.addView(chip("Delete") { lv.els.remove(e); lv.awaiting = null; lv.selected = null; lv.invalidate() })
         if (e.optString("t") == "cam") {
             pn.addView(gap())
+            val modeChip = chip(if (e.optString("m", "stick") == "swipe") "Mode: Swipe" else "Mode: Stick") {}
+            modeChip.setOnClickListener {
+                val next = if (e.optString("m", "stick") == "swipe") "stick" else "swipe"
+                e.put("m", next)
+                modeChip.text = if (next == "swipe") "Mode: Swipe" else "Mode: Stick"
+                say(if (next == "swipe") "Swipe: keeps turning while you hold the stick" else "Stick: works just like the left stick")
+            }
+            pn.addView(modeChip)
+            pn.addView(gap())
             val lbl = TextView(this).apply { setTextColor(Color.WHITE); textSize = 13f; text = "Speed %.1f".format(e.optDouble("s", 1.0)) }
             pn.addView(lbl)
             val sb = SeekBar(this).apply {

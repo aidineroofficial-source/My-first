@@ -38,6 +38,8 @@ class Engine(val touch: Touch) {
         val ax = o.optInt("ax", 0)
         val ay = o.optInt("ay", 1)
         val sens = o.optDouble("s", 1.0).toFloat()
+        /** Camera mode: "stick" = finger follows the stick like the left joystick (default); "swipe" = continuous drag. */
+        val mode: String = o.optString("m", "stick")
         var pid = -1
         var pressed = false
         var camX = 0f
@@ -185,10 +187,36 @@ class Engine(val touch: Touch) {
                     e.fy += (e.ty - e.fy) * kFinger
                     touch.set(e.pid, e.fx, e.fy)
                 }
-                "cam" -> tickCam(e, dt, now, kStick)
+                "cam" -> if (e.mode == "swipe") tickCam(e, dt, now, kStick) else tickCamStick(e, kFinger)
             }
         }
         touch.flush() // one MOVE carrying every finger, every 4 ms
+    }
+
+    /** Camera in stick mode: exactly like the left joystick — finger rests on the camera area and follows the stick. */
+    private fun tickCamStick(e: El, kFinger: Float) {
+        val x = axes[e.ax] ?: 0f
+        val y = axes[e.ay] ?: 0f
+        val mag = hypot(x, y)
+        val s = shaped(mag)
+        val cx = e.x * screenW
+        val cy = e.y * screenH
+        if (enabled && s > 0f) {
+            val hw = e.w * screenW / 2f
+            val hh = e.h * screenH / 2f
+            val reach = e.sens.coerceIn(0.2f, 3f) / 3f // speed slider = how far the finger travels
+            e.tx = cx + x / mag * s * hw * reach * 1.0f
+            e.ty = cy + y / mag * s * hh * reach * 1.0f
+            if (e.pid < 0) {
+                e.pid = touch.down(cx, cy)
+                e.fx = cx; e.fy = cy
+            }
+            e.fx += (e.tx - e.fx) * kFinger
+            e.fy += (e.ty - e.fy) * kFinger
+            touch.set(e.pid, e.fx, e.fy)
+        } else if (e.pid >= 0) {
+            touch.up(e.pid); e.pid = -1
+        }
     }
 
     /**
