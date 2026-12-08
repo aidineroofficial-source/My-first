@@ -29,6 +29,8 @@ class MainActivity : Activity() {
     private lateinit var engineDot: View
     private lateinit var engineText: TextView
     private lateinit var activateBox: LinearLayout
+    private lateinit var startEngineBtn: TextView
+    private lateinit var engineOut: TextView
     private lateinit var padText: TextView
     private lateinit var vader: VaderView
     private lateinit var startBtn: TextView
@@ -73,7 +75,17 @@ class MainActivity : Activity() {
         row.addView(engineText)
         engine.addView(row)
         activateBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        activateBox.addView(body("The engine runs with ADB rights so it can read your Vader directly and tap the screen like real fingers. Start it once after each phone restart — paste this in Termux:"))
+        activateBox.addView(body("The engine runs with shell rights so it can read your Vader directly and tap the screen like real fingers. Start Shizuku first (after a restart), then tap:"))
+        startEngineBtn = button("Start engine with Shizuku", primary = true) { startEngine() }
+        activateBox.addView(startEngineBtn, LinearLayout.LayoutParams(-1, dp(54f)).apply { topMargin = dp(12f) })
+        engineOut = TextView(this).apply {
+            typeface = Typeface.MONOSPACE; textSize = 11f; setTextColor(Theme.DIM); visibility = View.GONE
+            setTextIsSelectable(true)
+            background = Theme.pill(this@MainActivity, Color.parseColor("#0C0C14"), 12f)
+            setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+        }
+        activateBox.addView(engineOut, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10f) })
+        activateBox.addView(body("No Shizuku? Paste this in Termux instead:"))
         val cmd = Store.activationCommand(this)
         activateBox.addView(TextView(this).apply {
             text = cmd; typeface = Typeface.MONOSPACE; textSize = 11f; setTextColor(Theme.CYAN)
@@ -81,7 +93,7 @@ class MainActivity : Activity() {
             background = Theme.pill(this@MainActivity, Color.parseColor("#0C0C14"), 12f)
             setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10f) })
-        activateBox.addView(button("Copy activation command", primary = true) {
+        activateBox.addView(button("Copy Termux command") {
             val cm = getSystemService(ClipboardManager::class.java)
             cm.setPrimaryClip(ClipData.newPlainText("Onyx Mapper", cmd))
             Toast.makeText(this, "Copied — paste it in Termux", Toast.LENGTH_SHORT).show()
@@ -137,6 +149,13 @@ class MainActivity : Activity() {
         Link.send(JSONObject().put("type", "watch").put("on", true))
         renderEngine()
         renderProfiles()
+        // Smart start: if Shizuku is ready and the engine is off, start it automatically once.
+        if (!autoTried) {
+            autoTried = true
+            window.decorView.postDelayed({
+                if (!Link.connected && EngineStarter.shizukuRunning() && EngineStarter.granted()) startEngine()
+            }, 1200)
+        }
         startBtn.text = if (OverlayService.running) "Stop Onyx Mapper" else "Start Onyx Mapper"
     }
 
@@ -164,6 +183,18 @@ class MainActivity : Activity() {
             if (on) "No controller found — pair the Vader 5 Pro over Bluetooth" else "Start the engine to see your controller"
         st.optJSONArray("centered")?.let { a -> vader.setCentered((0 until a.length()).map { a.getInt(it) }.toSet()) }
         if (on) Link.send(JSONObject().put("type", "watch").put("on", true))
+    }
+
+    private var autoTried = false
+
+    private fun startEngine() {
+        startEngineBtn.text = "Starting…"
+        EngineStarter.start(this) { ok, out ->
+            startEngineBtn.text = "Start engine with Shizuku"
+            engineOut.visibility = if (out.isNotBlank() && !ok) View.VISIBLE else View.GONE
+            engineOut.text = out
+            Toast.makeText(this, if (ok) "Engine started" else "Engine didn't start — see details", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun renderProfiles() {

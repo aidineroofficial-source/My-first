@@ -108,6 +108,17 @@ object Store {
     fun flag(ctx: Context, key: String, def: Boolean) = prefs(ctx).getBoolean(key, def)
     fun setFlag(ctx: Context, key: String, v: Boolean) = prefs(ctx).edit().putBoolean(key, v).apply()
 
+    /** The command run as the shell user (by Shizuku, or inside `adb shell`). Waits until the engine says it's listening. */
+    fun shellStartCommand(ctx: Context): String {
+        val t = token(ctx)
+        return "pkill -f mapper.server.Server 2>/dev/null; appops set com.onyx.mapper SYSTEM_ALERT_WINDOW allow; " +
+            "rm -f /data/local/tmp/onyx_mapper.log; " +
+            "CLASSPATH=\$(pm path com.onyx.mapper | head -1 | cut -d: -f2) nohup app_process / com.onyx.mapper.server.Server $t " +
+            ">/data/local/tmp/onyx_mapper.out 2>&1 & " +
+            "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 0.5; grep -q listening /data/local/tmp/onyx_mapper.log 2>/dev/null && break; done; " +
+            "cat /data/local/tmp/onyx_mapper.out; cat /data/local/tmp/onyx_mapper.log 2>/dev/null"
+    }
+
     fun activationCommand(ctx: Context): String {
         val t = token(ctx)
         return "adb connect 127.0.0.1:5555 >/dev/null; adb -s 127.0.0.1:5555 shell " +

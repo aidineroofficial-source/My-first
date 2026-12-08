@@ -21,6 +21,7 @@ object Server {
 
     @JvmStatic
     fun main(args: Array<String>) {
+        System.err.println("onyx engine booting")
         val token = args.getOrNull(0) ?: ""
         try { Looper.prepareMainLooper() } catch (_: Throwable) {}
         try { File(LOG).delete() } catch (_: Exception) {}
