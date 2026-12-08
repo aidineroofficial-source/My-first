@@ -1,0 +1,178 @@
+package com.onyx.mapper
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedWriter
+import java.io.OutputStreamWriter
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.security.SecureRandom
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+
+object Theme {
+    val BG = Color.parseColor("#09090E")
+    val CARD = Color.parseColor("#13131B")
+    val STROKE = Color.parseColor("#24243A")
+    val TEXT = Color.parseColor("#F4F4FA")
+    val DIM = Color.parseColor("#8A8AA3")
+    val VIOLET = Color.parseColor("#8B5CF6")
+    val CYAN = Color.parseColor("#22D3EE")
+    val GREEN = Color.parseColor("#34D399")
+    val RED = Color.parseColor("#F87171")
+
+    fun dp(ctx: Context, v: Float) = v * ctx.resources.displayMetrics.density
+
+    fun card(ctx: Context, radius: Float = 22f) = GradientDrawable().apply {
+        setColor(CARD); cornerRadius = dp(ctx, radius); setStroke(dp(ctx, 1f).toInt(), STROKE)
+    }
+
+    fun accent(ctx: Context, radius: Float = 18f) = GradientDrawable(
+        GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(VIOLET, CYAN)
+    ).apply { cornerRadius = dp(ctx, radius) }
+
+    fun pill(ctx: Context, color: Int, radius: Float = 14f) = GradientDrawable().apply {
+        setColor(color); cornerRadius = dp(ctx, radius)
+    }
+}
+
+/** Human names for what the engine reports. Linux gamepad codes, as the Vader 5 Pro sends them over Bluetooth. */
+object Labels {
+    private val keys = mapOf(
+        304 to "A", 305 to "B", 306 to "C", 307 to "X", 308 to "Y", 309 to "Z",
+        310 to "LB", 311 to "RB", 312 to "LT", 313 to "RT", 314 to "VIEW", 315 to "MENU",
+        316 to "HOME", 317 to "L3", 318 to "R3", 544 to "↑", 545 to "↓", 546 to "←", 547 to "→",
+        158 to "BACK", 172 to "HOME", 139 to "MENU"
+    )
+
+    fun of(bind: String): String {
+        if (bind.isEmpty()) return "?"
+        if (bind[0] == 'K') {
+            val c = bind.substring(1).toIntOrNull() ?: return bind
+            return keys[c] ?: if (c in 0x2c0..0x2ff) "P${c - 0x2c0 + 1}" else "K$c"
+        }
+        if (bind[0] == 'A' && bind.length >= 3) {
+            val c = bind.substring(1, bind.length - 1).toIntOrNull() ?: return bind
+            val plus = bind.last() == '+'
+            return when (c) {
+                16 -> if (plus) "→" else "←"
+                17 -> if (plus) "↓" else "↑"
+                10, 2 -> "LT"
+                9, 5 -> "RT"
+                else -> "AX$c${if (plus) "+" else "−"}"
+            }
+        }
+        return bind
+    }
+
+    fun stickName(ax: Int): String = when (ax) { 0, 1 -> "L-STICK"; 3, 4, 2, 5 -> "R-STICK"; else -> "STICK" }
+}
+
+/** Saved layouts, one per game package. */
+object Store {
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("onyx", Context.MODE_PRIVATE)
+
+    fun token(ctx: Context): String {
+        val p = prefs(ctx)
+        p.getString("token", null)?.let { return it }
+        val b = ByteArray(12); SecureRandom().nextBytes(b)
+        val t = b.joinToString("") { "%02x".format(it) }
+        p.edit().putString("token", t).apply()
+        return t
+    }
+
+    fun profiles(ctx: Context): JSONObject =
+        try { JSONObject(prefs(ctx).getString("profiles", "{}")!!) } catch (_: Exception) { JSONObject() }
+
+    fun saveProfiles(ctx: Context, p: JSONObject) {
+        prefs(ctx).edit().putString("profiles", p.toString()).apply()
+        Link.send(JSONObject().put("type", "profiles").put("data", p))
+    }
+
+    fun profile(ctx: Context, pkg: String): JSONObject =
+        profiles(ctx).optJSONObject(pkg) ?: JSONObject().put("els", JSONArray())
+
+    fun putProfile(ctx: Context, pkg: String, prof: JSONObject) {
+        val all = profiles(ctx); all.put(pkg, prof); saveProfiles(ctx, all)
+    }
+
+    fun deleteProfile(ctx: Context, pkg: String) {
+        val all = profiles(ctx); all.remove(pkg); saveProfiles(ctx, all)
+    }
+
+    fun flag(ctx: Context, key: String, def: Boolean) = prefs(ctx).getBoolean(key, def)
+    fun setFlag(ctx: Context, key: String, v: Boolean) = prefs(ctx).edit().putBoolean(key, v).apply()
+
+    fun activationCommand(ctx: Context): String {
+        val t = token(ctx)
+        return "adb connect 127.0.0.1:5555 >/dev/null; adb -s 127.0.0.1:5555 shell " +
+            "\"pkill -f com.onyx.mapper.server; appops set com.onyx.mapper SYSTEM_ALERT_WINDOW allow; " +
+            "CLASSPATH=\\\$(pm path com.onyx.mapper | cut -d: -f2) nohup app_process / com.onyx.mapper.server.Server $t >/dev/null 2>&1 &\""
+    }
+}
+
+/** Connection to the engine. Reconnects on its own; listeners get messages on the main thread. */
+object Link {
+    @Volatile var connected = false; private set
+    @Volatile var status: JSONObject = JSONObject(); private set
+    val listeners = CopyOnWriteArrayList<(JSONObject) -> Unit>()
+    private val main = Handler(Looper.getMainLooper())
+    private val tx = Executors.newSingleThreadExecutor()
+    @Volatile private var out: BufferedWriter? = null
+    @Volatile private var started = false
+    private lateinit var app: Context
+
+    fun start(ctx: Context) {
+        if (started) return
+        started = true
+        app = ctx.applicationContext
+        Thread({ loop() }, "onyx-link").start()
+    }
+
+    private fun loop() {
+        while (true) {
+            try {
+                val s = Socket()
+                s.connect(InetSocketAddress("127.0.0.1", 27199), 800)
+                s.tcpNoDelay = true
+                val w = BufferedWriter(OutputStreamWriter(s.getOutputStream()))
+                w.write(JSONObject().put("auth", Store.token(app)).toString()); w.newLine(); w.flush()
+                out = w
+                send(JSONObject().put("type", "profiles").put("data", Store.profiles(app)))
+                send(JSONObject().put("type", "grab").put("on", Store.flag(app, "grab", true)))
+                val r = s.getInputStream().bufferedReader()
+                while (true) {
+                    val line = r.readLine() ?: break
+                    val m = try { JSONObject(line) } catch (_: Exception) { continue }
+                    if (m.optString("type") == "status") { status = m; setConnected(true) }
+                    main.post { for (l in listeners) l(m) }
+                }
+                s.close()
+            } catch (_: Exception) {}
+            out = null
+            setConnected(false)
+            try { Thread.sleep(1000) } catch (_: InterruptedException) {}
+        }
+    }
+
+    private fun setConnected(v: Boolean) {
+        if (connected == v) return
+        connected = v
+        val m = JSONObject().put("type", "link").put("on", v)
+        main.post { for (l in listeners) l(m) }
+    }
+
+    fun send(o: JSONObject) {
+        tx.execute {
+            val w = out ?: return@execute
+            try { w.write(o.toString()); w.newLine(); w.flush() } catch (_: Exception) {}
+        }
+    }
+
+    fun fg(): String = status.optString("fg")
+}

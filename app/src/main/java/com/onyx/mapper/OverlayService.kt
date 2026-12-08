@@ -1,0 +1,336 @@
+package com.onyx.mapper
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.os.Build
+import android.os.IBinder
+import android.provider.Settings
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.math.abs
+
+/** The floating bubble, the in-game editor and the optional button hints. */
+class OverlayService : Service() {
+
+    companion object {
+        @Volatile var running = false
+        const val ACTION_STOP = "com.onyx.mapper.STOP"
+    }
+
+    private lateinit var wm: WindowManager
+    private var bubble: View? = null
+    private var hints: LayoutView? = null
+    private var editor: FrameLayout? = null
+    private var editView: LayoutView? = null
+    private var banner: TextView? = null
+    private var panel: LinearLayout? = null
+    private var editPkg = ""
+    private var lastFg = ""
+    private val d get() = resources.displayMetrics.density
+
+    private val listener: (JSONObject) -> Unit = { m -> onMsg(m) }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
+        return START_STICKY
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        running = true
+        wm = getSystemService(WindowManager::class.java)
+        goForeground()
+        Link.start(this)
+        Link.listeners.add(listener)
+        if (Settings.canDrawOverlays(this)) {
+            addBubble()
+            refreshHints()
+        } else {
+            Toast.makeText(this, "Onyx Mapper needs \"display over other apps\" — run the activation command", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onDestroy() {
+        running = false
+        Link.listeners.remove(listener)
+        closeEditor(save = false)
+        bubble?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        hints?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        super.onDestroy()
+    }
+
+    private fun goForeground() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("mapper", "Onyx Mapper", NotificationManager.IMPORTANCE_MIN))
+        val stop = PendingIntent.getService(this, 0, Intent(this, OverlayService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
+        val open = PendingIntent.getActivity(this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val n = Notification.Builder(this, "mapper")
+            .setContentTitle("Onyx Mapper")
+            .setContentText("Tap the bubble over your game to edit its layout")
+            .setSmallIcon(R.drawable.ic_mapper)
+            .setContentIntent(open)
+            .addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?, "Stop", stop).build())
+            .setOngoing(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= 34) startForeground(7, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        else startForeground(7, n)
+    }
+
+    private fun overlayParams(w: Int, h: Int, touchable: Boolean): WindowManager.LayoutParams {
+        var f = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        if (!touchable) f = f or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        return WindowManager.LayoutParams(w, h, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, f, PixelFormat.TRANSLUCENT).apply {
+            gravity = Gravity.TOP or Gravity.START
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            fitInsetsTypes = 0
+        }
+    }
+
+    /** Full logical screen, so the layout's coordinates line up exactly with where touches land. */
+    private fun fullParams(touchable: Boolean): WindowManager.LayoutParams {
+        val pt = android.graphics.Point()
+        @Suppress("DEPRECATION")
+        getSystemService(android.hardware.display.DisplayManager::class.java).getDisplay(0).getRealSize(pt)
+        return overlayParams(pt.x, pt.y, touchable)
+    }
+
+    // ---------------- bubble ----------------
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun addBubble() {
+        val size = (54 * d).toInt()
+        val v = TextView(this).apply {
+            text = "◎"; textSize = 24f; gravity = Gravity.CENTER; setTextColor(Color.WHITE)
+            background = Theme.accent(this@OverlayService, 27f)
+            elevation = 12 * d
+            alpha = 0.92f
+        }
+        val p = overlayParams(size, size, true).apply { x = (12 * d).toInt(); y = (180 * d).toInt() }
+        var sx = 0f; var sy = 0f; var px = 0; var py = 0; var moved = false
+        v.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; px = p.x; py = p.y; moved = false }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - sx; val dy = e.rawY - sy
+                    if (abs(dx) + abs(dy) > 12 * d) moved = true
+                    p.x = px + dx.toInt(); p.y = py + dy.toInt()
+                    try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
+                }
+                MotionEvent.ACTION_UP -> if (!moved) { if (editor == null) openEditor() else closeEditor(save = true) }
+            }
+            true
+        }
+        wm.addView(v, p)
+        bubble = v
+    }
+
+    // ---------------- hints ----------------
+
+    private fun refreshHints() {
+        val show = Store.flag(this, "hints", true) && editor == null && Settings.canDrawOverlays(this)
+        val fg = Link.fg()
+        val els = Store.profile(this, fg).optJSONArray("els") ?: JSONArray()
+        if (!show || fg.isEmpty() || els.length() == 0) {
+            hints?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+            hints = null
+            return
+        }
+        val h = hints ?: LayoutView(this, edit = false).also {
+            // Touches pass through windows of <=80% opacity on Android 12+; keep it subtle.
+            wm.addView(it, fullParams(false).apply { alpha = 0.55f })
+            hints = it
+        }
+        h.els.clear()
+        for (i in 0 until els.length()) h.els.add(els.getJSONObject(i))
+        h.invalidate()
+    }
+
+    // ---------------- editor ----------------
+
+    private fun chip(label: String, primary: Boolean = false, onClick: () -> Unit) = TextView(this).apply {
+        text = label; textSize = 14f; setTextColor(Color.WHITE)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        setPadding((16 * d).toInt(), (10 * d).toInt(), (16 * d).toInt(), (10 * d).toInt())
+        background = if (primary) Theme.accent(this@OverlayService, 20f) else Theme.pill(this@OverlayService, Color.argb(230, 24, 24, 36), 20f)
+        setOnClickListener { onClick() }
+    }
+
+    private fun openEditor() {
+        val pkg = Link.fg()
+        if (!Link.connected) { Toast.makeText(this, "Engine not running — open Onyx Mapper and activate it", Toast.LENGTH_LONG).show(); return }
+        if (pkg.isEmpty()) { Toast.makeText(this, "Open your game first, then tap the bubble", Toast.LENGTH_LONG).show(); return }
+        editPkg = pkg
+        hints?.let { try { wm.removeView(it) } catch (_: Exception) {} }; hints = null
+        Link.send(JSONObject().put("type", "enable").put("on", false))
+        Link.send(JSONObject().put("type", "learn").put("on", true))
+
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.argb(70, 0, 0, 0)) }
+        val lv = LayoutView(this, edit = true)
+        val prof = Store.profile(this, pkg)
+        val arr = prof.optJSONArray("els") ?: JSONArray()
+        for (i in 0 until arr.length()) lv.els.add(JSONObject(arr.getJSONObject(i).toString()))
+        lv.onSelect = { showPanel(it) }
+        root.addView(lv, FrameLayout.LayoutParams(-1, -1))
+
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        fun gap() = View(this).apply { layoutParams = LinearLayout.LayoutParams((8 * d).toInt(), 1) }
+        bar.addView(chip("+ Button") { add(lv, "btn") }); bar.addView(gap())
+        bar.addView(chip("+ Joystick") { add(lv, "stick") }); bar.addView(gap())
+        bar.addView(chip("+ Camera") { add(lv, "cam") }); bar.addView(gap())
+        bar.addView(chip("Cancel") { closeEditor(save = false) }); bar.addView(gap())
+        bar.addView(chip("Save", primary = true) { closeEditor(save = true) })
+        val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(bar) }
+        root.addView(scroll, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = (14 * d).toInt() })
+
+        val b = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 13f; gravity = Gravity.CENTER
+            setPadding((14 * d).toInt(), (6 * d).toInt(), (14 * d).toInt(), (6 * d).toInt())
+            background = Theme.pill(this@OverlayService, Color.argb(200, 10, 10, 16), 14f)
+        }
+        banner = b
+        root.addView(b, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = (66 * d).toInt() })
+        say("Editing ${appName(pkg)} — drag to move, drag the round handle to resize")
+
+        val pn = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding((10 * d).toInt(), (8 * d).toInt(), (10 * d).toInt(), (8 * d).toInt())
+            background = Theme.pill(this@OverlayService, Color.argb(225, 16, 16, 26), 22f)
+            visibility = View.GONE
+        }
+        panel = pn
+        root.addView(pn, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = (18 * d).toInt() })
+
+        wm.addView(root, fullParams(true))
+        editor = root
+        editView = lv
+    }
+
+    private fun say(t: String) { banner?.text = t }
+
+    private fun add(lv: LayoutView, type: String) {
+        val e = JSONObject().put("t", type)
+        when (type) {
+            "btn" -> e.put("x", 0.75).put("y", 0.6).put("r", 0.04).put("b", "")
+            "stick" -> e.put("x", 0.17).put("y", 0.68).put("r", 0.1).put("ax", 0).put("ay", 1)
+            "cam" -> e.put("x", 0.66).put("y", 0.42).put("w", 0.5).put("h", 0.62).put("s", 1.0).put("ax", 3).put("ay", 4)
+        }
+        lv.els.add(e)
+        lv.selected = e
+        lv.awaiting = e
+        say(if (type == "btn") "Press the Vader button for this spot" else "Move the stick that should control this")
+    }
+
+    private fun onRaw(id: String) {
+        val lv = editView ?: return
+        val e = lv.awaiting ?: return
+        if (e.optString("t") == "btn") {
+            e.put("b", id)
+            say("Bound to ${Labels.of(id)} — drag it onto the game's button")
+        } else {
+            if (!id.startsWith("A")) return
+            val code = id.substring(1, id.length - 1).toIntOrNull() ?: return
+            if (code == 16 || code == 17) return // d-pad, not a stick
+            val pair = when (code) { 0, 1 -> 0 to 1; 3, 4 -> 3 to 4; 2, 5 -> 2 to 5; else -> if (code % 2 == 0) code to code + 1 else code - 1 to code }
+            e.put("ax", pair.first).put("ay", pair.second)
+            say("${Labels.stickName(pair.first)} set — place it over the game's ${if (e.optString("t") == "cam") "camera area" else "joystick"}")
+        }
+        lv.awaiting = null
+        lv.invalidate()
+        showPanel(lv.selected)
+    }
+
+    private fun showPanel(e: JSONObject?) {
+        val pn = panel ?: return
+        val lv = editView ?: return
+        pn.removeAllViews()
+        if (e == null) { pn.visibility = View.GONE; return }
+        pn.visibility = View.VISIBLE
+        fun gap() = View(this).apply { layoutParams = LinearLayout.LayoutParams((8 * d).toInt(), 1) }
+        pn.addView(chip("Rebind") {
+            lv.awaiting = e
+            say(if (e.optString("t") == "btn") "Press the Vader button for this spot" else "Move the stick that should control this")
+        })
+        pn.addView(gap())
+        pn.addView(chip("Delete") { lv.els.remove(e); lv.selected = null; lv.invalidate() })
+        if (e.optString("t") == "cam") {
+            pn.addView(gap())
+            val lbl = TextView(this).apply { setTextColor(Color.WHITE); textSize = 13f; text = "Speed %.1f".format(e.optDouble("s", 1.0)) }
+            pn.addView(lbl)
+            val sb = SeekBar(this).apply {
+                max = 28; progress = ((e.optDouble("s", 1.0) - 0.2) * 10).toInt().coerceIn(0, 28)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                        val v = 0.2 + p / 10.0
+                        e.put("s", v); lbl.text = "Speed %.1f".format(v); lv.invalidate()
+                    }
+                    override fun onStartTrackingTouch(s: SeekBar?) {}
+                    override fun onStopTrackingTouch(s: SeekBar?) {}
+                })
+            }
+            pn.addView(sb, LinearLayout.LayoutParams((180 * d).toInt(), -2))
+        }
+    }
+
+    private fun closeEditor(save: Boolean) {
+        val root = editor ?: return
+        val lv = editView
+        if (save && lv != null && editPkg.isNotEmpty()) {
+            val prof = Store.profile(this, editPkg)
+            val arr = JSONArray()
+            for (e in lv.els) if (e.optString("t") != "btn" || e.optString("b").isNotEmpty()) arr.put(e)
+            prof.put("els", arr).put("name", appName(editPkg))
+            Store.putProfile(this, editPkg, prof)
+            Toast.makeText(this, "Layout saved for ${appName(editPkg)}", Toast.LENGTH_SHORT).show()
+        }
+        try { wm.removeView(root) } catch (_: Exception) {}
+        editor = null; editView = null; banner = null; panel = null
+        Link.send(JSONObject().put("type", "learn").put("on", false))
+        Link.send(JSONObject().put("type", "enable").put("on", true))
+        refreshHints()
+    }
+
+    private fun appName(pkg: String): String = try {
+        packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+    } catch (_: Exception) { pkg }
+
+    private fun onMsg(m: JSONObject) {
+        when (m.optString("type")) {
+            "raw" -> onRaw(m.optString("id"))
+            "status" -> {
+                val fg = m.optString("fg")
+                if (fg != lastFg) { lastFg = fg; if (editor == null) refreshHints() }
+            }
+            "hints" -> refreshHints()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Rotation: resize the full-screen windows to the new screen.
+        hints?.let { try { wm.updateViewLayout(it, fullParams(false).apply { alpha = 0.55f }) } catch (_: Exception) {} }
+        editor?.let { try { wm.updateViewLayout(it, fullParams(true)) } catch (_: Exception) {} }
+    }
+}
