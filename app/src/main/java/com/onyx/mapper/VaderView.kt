@@ -36,11 +36,18 @@ class VaderView(ctx: Context) : View(ctx) {
     }
 
     private fun ax(c: Int) = axes[c] ?: 0f
-    private fun rightPair(): Pair<Int, Int> = if (3 in centered && 4 in centered) 3 to 4 else 2 to 5
+    private fun rightPair(): Pair<Int, Int> {
+        val rx = Labels.axisFor("Z", "RX"); val ry = Labels.axisFor("RZ", "RY")
+        if (rx != null && ry != null) return rx to ry
+        return if (3 in centered && 4 in centered) 3 to 4 else 2 to 5
+    }
+    private fun k(name: String, def: Int) = keys.contains(Labels.codeFor(name, def))
     private fun trig(left: Boolean): Float {
+        val named = if (left) Labels.axisFor("LTRIGGER", "BRAKE") else Labels.axisFor("RTRIGGER", "GAS")
+        if (named != null && axes.containsKey(named)) return ax(named)
         val cands = if (left) listOf(10, 2) else listOf(9, 5)
         for (c in cands) if (c !in centered && axes.containsKey(c)) return ax(c)
-        return if (keys.contains(if (left) 312 else 313)) 1f else 0f
+        return if (k(if (left) "BUTTON_L2" else "BUTTON_R2", if (left) 312 else 313)) 1f else 0f
     }
 
     override fun onDraw(c: Canvas) {
@@ -53,8 +60,8 @@ class VaderView(ctx: Context) : View(ctx) {
         // triggers + bumpers
         drawTrigger(c, RectF(58f, 4f, 128f, 22f), trig(true), "LT")
         drawTrigger(c, RectF(232f, 4f, 302f, 22f), trig(false), "RT")
-        drawBumper(c, RectF(52f, 26f, 134f, 40f), keys.contains(310), "LB")
-        drawBumper(c, RectF(226f, 26f, 308f, 40f), keys.contains(311), "RB")
+        drawBumper(c, RectF(52f, 26f, 134f, 40f), k("BUTTON_L1", 310), "LB")
+        drawBumper(c, RectF(226f, 26f, 308f, 40f), k("BUTTON_R1", 311), "RB")
 
         // body with grips
         val p = Path().apply {
@@ -74,25 +81,25 @@ class VaderView(ctx: Context) : View(ctx) {
         c.drawPath(p, stroke)
 
         // sticks
-        drawStick(c, 92f, 88f, ax(0), ax(1), keys.contains(317))
+        drawStick(c, 92f, 88f, ax(0), ax(1), k("BUTTON_THUMBL", 317))
         val (rx, ry) = rightPair()
-        drawStick(c, 232f, 128f, ax(rx), ax(ry), keys.contains(318))
+        drawStick(c, 232f, 128f, ax(rx), ax(ry), k("BUTTON_THUMBR", 318))
 
         // d-pad (buttons or hat axes)
         val hx = ax(16); val hy = ax(17)
-        drawPad(c, 128f, 128f, up = hy < -0.5f || keys.contains(544), down = hy > 0.5f || keys.contains(545),
-            left = hx < -0.5f || keys.contains(546), right = hx > 0.5f || keys.contains(547))
+        drawPad(c, 128f, 128f, up = hy < -0.5f || k("DPAD_UP", 544), down = hy > 0.5f || k("DPAD_DOWN", 545),
+            left = hx < -0.5f || k("DPAD_LEFT", 546), right = hx > 0.5f || k("DPAD_RIGHT", 547))
 
         // face buttons
-        drawFace(c, 270f, 104f, "A", keys.contains(304), Color.parseColor("#34D399"))
-        drawFace(c, 292f, 82f, "B", keys.contains(305), Color.parseColor("#F87171"))
-        drawFace(c, 248f, 82f, "X", keys.contains(307), Color.parseColor("#60A5FA"))
-        drawFace(c, 270f, 60f, "Y", keys.contains(308), Color.parseColor("#FBBF24"))
+        drawFace(c, 270f, 104f, "A", k("BUTTON_A", 304), Color.parseColor("#34D399"))
+        drawFace(c, 292f, 82f, "B", k("BUTTON_B", 305), Color.parseColor("#F87171"))
+        drawFace(c, 248f, 82f, "X", k("BUTTON_X", 307), Color.parseColor("#60A5FA"))
+        drawFace(c, 270f, 60f, "Y", k("BUTTON_Y", 308), Color.parseColor("#FBBF24"))
 
         // view / menu / home
-        drawSmall(c, 158f, 74f, keys.contains(314))
-        drawSmall(c, 202f, 74f, keys.contains(315))
-        drawSmall(c, 180f, 100f, keys.contains(316), 8f)
+        drawSmall(c, 158f, 74f, k("BUTTON_SELECT", 314))
+        drawSmall(c, 202f, 74f, k("BUTTON_START", 315))
+        drawSmall(c, 180f, 100f, k("BUTTON_MODE", 316), 8f)
 
         // back paddles hint (any extra key lights the logo)
         val extra = keys.any { it !in setOf(304, 305, 307, 308, 310, 311, 312, 313, 314, 315, 316, 317, 318, 544, 545, 546, 547) }

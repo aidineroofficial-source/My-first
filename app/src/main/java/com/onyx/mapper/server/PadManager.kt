@@ -21,6 +21,12 @@ class PadManager(private val engine: Engine) {
         private set
     @Volatile var centeredAxes: Set<Int> = emptySet()
         private set
+    /** Android's own names for the pad's buttons/axes (from its key layout file): what A/B/X/Y really are. */
+    @Volatile var keyNames: Map<Int, String> = emptyMap()
+        private set
+    @Volatile var axisNames: Map<Int, String> = emptyMap()
+        private set
+    private val layoutCache = HashMap<String, Pair<Map<Int, String>, Map<Int, String>>>()
 
     fun start() {
         Thread({
@@ -41,6 +47,12 @@ class PadManager(private val engine: Engine) {
         val pads = devs.filter { isPad(it) }
         names = pads.map { it.name }
         centeredAxes = pads.flatMap { d -> d.abs.filter { it.value.centered }.keys }.toSet()
+        val kn = HashMap<Int, String>(); val an = HashMap<Int, String>()
+        for (d in pads) {
+            val (k, a) = layoutCache.getOrPut(d.path) { loadLayout(d.path) }
+            kn.putAll(k); an.putAll(a)
+        }
+        keyNames = kn; axisNames = an
         for (d in pads) {
             val already = synchronized(open) { open.containsKey(d.path) }
             if (already) continue
@@ -116,6 +128,52 @@ class PadManager(private val engine: Engine) {
             libcore.javaClass.getMethod("ioctlInt", FileDescriptor::class.java, Int::class.javaPrimitiveType, refCls)
                 .invoke(libcore, fd, EVIOCGRAB, ref)
         } catch (t: Throwable) { Server.log("grab failed: $t") }
+    }
+
+    private fun sysHex(path: String): Int =
+        try { java.io.File(path).readText().trim().toInt(16) } catch (_: Exception) { -1 }
+
+    /** Finds the .kl file Android uses for this exact controller (vendor/product), like the input system does. */
+    private fun loadLayout(devPath: String): Pair<Map<Int, String>, Map<Int, String>> {
+        val ev = devPath.substringAfterLast('/')
+        val base = "/sys/class/input/$ev/device/id"
+        val v = sysHex("$base/vendor"); val p = sysHex("$base/product"); val ver = sysHex("$base/version")
+        val dirs = listOf("/odm/usr/keylayout", "/vendor/usr/keylayout", "/system/usr/keylayout",
+            "/product/usr/keylayout", "/data/system/devices/keylayout")
+        val names = ArrayList<String>()
+        if (v >= 0 && p >= 0) {
+            if (ver >= 0) names.add("Vendor_%04x_Product_%04x_Version_%04x.kl".format(v, p, ver))
+            names.add("Vendor_%04x_Product_%04x.kl".format(v, p))
+        }
+        names.add("Generic.kl")
+        for (n in names) for (dir in dirs) {
+            val f = java.io.File(dir, n)
+            if (f.canRead()) {
+                Server.log("layout for $ev (${"%04x:%04x".format(v, p)}): ${f.path}")
+                return parseKl(f.readText())
+            }
+        }
+        return emptyMap<Int, String>() to emptyMap()
+    }
+
+    private fun num(t: String): Int? = if (t.startsWith("0x")) t.substring(2).toIntOrNull(16) else t.toIntOrNull()
+
+    private fun parseKl(text: String): Pair<Map<Int, String>, Map<Int, String>> {
+        val keys = HashMap<Int, String>(); val axes = HashMap<Int, String>()
+        for (raw in text.lines()) {
+            val t = raw.substringBefore('#').trim().split(Regex("\\s+"))
+            if (t.size < 3) continue
+            if (t[0] == "key" && t[1] != "usage") num(t[1])?.let { keys[it] = t[2] }
+            else if (t[0] == "axis") {
+                val c = num(t[1]) ?: continue
+                when (t[2]) {
+                    "invert" -> if (t.size >= 4) axes[c] = t[3]
+                    "split" -> {}
+                    else -> axes[c] = t[2]
+                }
+            }
+        }
+        return keys to axes
     }
 
     private fun exec(cmd: String): String = try {

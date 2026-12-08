@@ -337,8 +337,7 @@ class OverlayService : Service() {
         b.alpha = 0.4f; b.animate().alpha(1f).setDuration(160).start()
     }
 
-    private fun stickPair(code: Int): Pair<Int, Int> =
-        when (code) { 0, 1 -> 0 to 1; 3, 4 -> 3 to 4; 2, 5 -> 2 to 5; else -> if (code % 2 == 0) code to code + 1 else code - 1 to code }
+    private fun stickPair(code: Int): Pair<Int, Int> = Labels.stickPair(code)
 
     /** Smart mapping: binds whatever is waiting, otherwise creates or highlights controls by itself. */
     private fun onRaw(id: String) {
@@ -349,7 +348,9 @@ class OverlayService : Service() {
         val isHat = code == 16 || code == 17
         val centered = Link.status.optJSONArray("centered")?.let { a -> (0 until a.length()).map { a.getInt(it) }.toSet() } ?: emptySet()
         // A centered axis that isn't the d-pad is a stick; triggers and d-pad act like buttons.
-        val isStick = isAxis && !isHat && (code in centered || (centered.isEmpty() && code in listOf(0, 1, 3, 4)))
+        val named = Labels.axisName(code)
+        val isStick = isAxis && !isHat && !Labels.isTriggerOrHat(code) &&
+            (named in setOf("X", "Y", "Z", "RZ", "RX", "RY") || code in centered || (centered.isEmpty() && code in listOf(0, 1, 3, 4)))
 
         val e = lv.awaiting
         if (e != null) {
@@ -384,7 +385,7 @@ class OverlayService : Service() {
                 lv.els.filter { it.optInt("ax", -1) == ax && it.optString("t") != "btn" }.forEach { lv.flash(it) }
                 return
             }
-            val isLeft = ax == 0
+            val isLeft = Labels.stickName(ax) == "L-STICK"
             val n = newElement(if (isLeft) "stick" else "cam").put("ax", ax).put("ay", ay)
             if (isLeft) n.put("x", 0.17).put("y", 0.68) else n.put("x", 0.66).put("y", 0.42)
             lv.els.add(n); lv.selected = n; lv.flash(n); lv.haptic()

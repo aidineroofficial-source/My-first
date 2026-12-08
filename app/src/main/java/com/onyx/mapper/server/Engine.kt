@@ -44,6 +44,9 @@ class Engine(val touch: Touch) {
         var camY = 0f
         var lastActive = 0L
         var lastUp = 0L
+        var tx = 0f; var ty = 0f      // where the finger should be
+        var fx = 0f; var fy = 0f      // where the finger is (eased toward the target)
+        var sx = 0f; var sy = 0f      // smoothed stick
     }
 
     private val keys = HashSet<Int>()
@@ -141,6 +144,7 @@ class Engine(val touch: Touch) {
         return ((mag - deadzone) / (1f - deadzone)).coerceIn(0f, 1f).pow(curve)
     }
 
+    /** Joystick: on input, set the target; the 250 Hz loop glides the finger there like a real thumb. */
     private fun applySticks() {
         for (e in els) {
             if (e.type != "stick") continue
@@ -152,10 +156,12 @@ class Engine(val touch: Touch) {
             val cy = e.y * screenH
             if (enabled && s > 0f) {
                 val rad = e.r * screenW
-                val px = cx + x / mag * s * rad
-                val py = cy + y / mag * s * rad
-                if (e.pid < 0) e.pid = touch.down(cx, cy)
-                touch.move(e.pid, px, py)
+                e.tx = cx + x / mag * s * rad
+                e.ty = cy + y / mag * s * rad
+                if (e.pid < 0) {
+                    e.pid = touch.down(cx, cy)
+                    e.fx = cx; e.fy = cy
+                }
             } else if (e.pid >= 0) {
                 touch.up(e.pid); e.pid = -1
             }
@@ -164,38 +170,67 @@ class Engine(val touch: Touch) {
 
     private var lastTickNs = 0L
 
-    @Synchronized private fun tickCamera() {
+    @Synchronized private fun tick() {
         val nowNs = System.nanoTime()
-        val dt = if (lastTickNs == 0L) 0.004f else ((nowNs - lastTickNs) / 1e9f).coerceAtMost(0.05f)
+        val dt = if (lastTickNs == 0L) 0.004f else ((nowNs - lastTickNs) / 1e9f).coerceIn(0.0005f, 0.05f)
         lastTickNs = nowNs
         val now = SystemClock.uptimeMillis()
+        val kFinger = 1f - kotlin.math.exp(-dt / 0.007f).toFloat()   // ~7 ms glide: smooth, still instant-feeling
+        val kStick = 1f - kotlin.math.exp(-dt / 0.012f).toFloat()    // filters coarse Bluetooth stick steps
+
         for (e in els) {
-            if (e.type != "cam") continue
-            val x = axes[e.ax] ?: 0f
-            val y = axes[e.ay] ?: 0f
-            val mag = hypot(x, y)
-            val s = shaped(mag, 1.6f)
-            val cx = e.x * screenW
-            val cy = e.y * screenH
-            val hw = e.w * screenW / 2f
-            val hh = e.h * screenH / 2f
-            if (enabled && s > 0f) {
-                e.lastActive = now
-                if (e.pid < 0) {
-                    if (now - e.lastUp >= 12) { e.camX = cx; e.camY = cy; e.pid = touch.down(cx, cy) }
-                    continue
+            when (e.type) {
+                "stick" -> if (e.pid >= 0) {
+                    e.fx += (e.tx - e.fx) * kFinger
+                    e.fy += (e.ty - e.fy) * kFinger
+                    touch.set(e.pid, e.fx, e.fy)
                 }
-                val speed = e.sens * screenW * 1.1f * s // px per second at full tilt
-                e.camX += x / mag * speed * dt
-                e.camY += y / mag * speed * dt
-                if (e.camX < cx - hw || e.camX > cx + hw || e.camY < cy - hh || e.camY > cy + hh) {
-                    touch.up(e.pid); e.pid = -1; e.lastUp = now   // hit the edge: lift and re-center
-                } else {
-                    touch.move(e.pid, e.camX, e.camY)
-                }
-            } else if (e.pid >= 0 && now - e.lastActive > 60) {
-                touch.up(e.pid); e.pid = -1; e.lastUp = now
+                "cam" -> tickCam(e, dt, now, kStick)
             }
+        }
+        touch.flush() // one MOVE carrying every finger, every 4 ms
+    }
+
+    /**
+     * Camera: drag at a speed set by the (smoothed) stick. At the edge of the area, the finger is lifted
+     * and put straight back on the OPPOSITE side along the direction of travel, giving the longest
+     * possible run before the next reset — that's what kills the chop when turning diagonally.
+     */
+    private fun tickCam(e: El, dt: Float, now: Long, kStick: Float) {
+        val rx = axes[e.ax] ?: 0f
+        val ry = axes[e.ay] ?: 0f
+        e.sx += (rx - e.sx) * kStick
+        e.sy += (ry - e.sy) * kStick
+        val x = e.sx; val y = e.sy
+        val mag = hypot(x, y)
+        val s = shaped(mag, 1.6f)
+        val cx = e.x * screenW
+        val cy = e.y * screenH
+        val hw = e.w * screenW / 2f
+        val hh = e.h * screenH / 2f
+        if (enabled && s > 0f && hypot(rx, ry) > deadzone * 0.8f) {
+            e.lastActive = now
+            val dx = x / mag; val dy = y / mag
+            if (e.pid < 0) {
+                // Start opposite to the direction we're about to move.
+                e.camX = cx - dx * hw * 0.7f; e.camY = cy - dy * hh * 0.7f
+                e.pid = touch.down(e.camX, e.camY)
+                return
+            }
+            val speed = e.sens * screenW * 1.1f * s
+            e.camX += dx * speed * dt
+            e.camY += dy * speed * dt
+            if (e.camX < cx - hw || e.camX > cx + hw || e.camY < cy - hh || e.camY > cy + hh) {
+                touch.up(e.pid)
+                e.camX = (cx - dx * hw * 0.85f).coerceIn(cx - hw, cx + hw)
+                e.camY = (cy - dy * hh * 0.85f).coerceIn(cy - hh, cy + hh)
+                e.pid = touch.down(e.camX, e.camY)
+            } else {
+                touch.set(e.pid, e.camX, e.camY)
+            }
+        } else if (e.pid >= 0 && now - e.lastActive > 50) {
+            touch.up(e.pid); e.pid = -1; e.lastUp = now
+            e.sx = 0f; e.sy = 0f
         }
     }
 
@@ -204,9 +239,14 @@ class Engine(val touch: Touch) {
     fun start() {
         Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            val period = 4_000_000L
+            var next = System.nanoTime()
             while (true) {
-                try { tickCamera() } catch (t: Throwable) { Server.log("tick: $t") }
-                try { Thread.sleep(4) } catch (_: InterruptedException) {}
+                try { tick() } catch (t: Throwable) { Server.log("tick: $t") }
+                next += period
+                var wait = next - System.nanoTime()
+                if (wait < -period) { next = System.nanoTime(); wait = 0 } // fell behind: resync, don't burst
+                if (wait > 0) java.util.concurrent.locks.LockSupport.parkNanos(wait)
             }
         }, "cam-tick").start()
 

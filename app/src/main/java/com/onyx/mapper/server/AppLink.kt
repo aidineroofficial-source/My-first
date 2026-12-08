@@ -65,8 +65,10 @@ class AppLink(private val engine: Engine, private val token: String) {
     fun sendStatus() {
         val pads = JSONArray(); engine.pads?.names?.forEach { pads.put(it) }
         val cen = JSONArray(); engine.pads?.centeredAxes?.forEach { cen.put(it) }
+        val kn = JSONObject(); engine.pads?.keyNames?.forEach { (c, n) -> kn.put(c.toString(), n) }
+        val an = JSONObject(); engine.pads?.axisNames?.forEach { (c, n) -> an.put(c.toString(), n) }
         send(JSONObject().put("type", "status").put("v", Server.VERSION).put("pads", pads)
-            .put("fg", engine.fgPkg).put("grab", engine.grab).put("centered", cen)
+            .put("fg", engine.fgPkg).put("grab", engine.grab).put("centered", cen).put("kn", kn).put("an", an)
             .put("w", engine.screenW.toDouble()).put("h", engine.screenH.toDouble()))
     }
 

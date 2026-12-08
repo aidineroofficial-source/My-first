@@ -71,10 +71,26 @@ class Touch(private val inj: Injector) {
         send(MotionEvent.ACTION_MOVE, SystemClock.uptimeMillis())
     }
 
+    private var dirty = false
+
+    /** Update a finger without sending yet; flush() sends one MOVE for all fingers (like a real panel scan). */
+    @Synchronized fun set(id: Int, x: Float, y: Float) {
+        val p = ptrs.firstOrNull { it.id == id } ?: return
+        if (p.x == x && p.y == y) return
+        p.x = x; p.y = y; dirty = true
+    }
+
+    @Synchronized fun flush() {
+        if (!dirty || ptrs.isEmpty()) { dirty = false; return }
+        dirty = false
+        send(MotionEvent.ACTION_MOVE, SystemClock.uptimeMillis())
+    }
+
     @Synchronized fun up(id: Int) {
         val i = ptrs.indexOfFirst { it.id == id }
         if (i < 0) return
         val now = SystemClock.uptimeMillis()
+        if (dirty) { dirty = false; send(MotionEvent.ACTION_MOVE, now) } // land pending moves first
         if (ptrs.size == 1) send(MotionEvent.ACTION_UP, now)
         else send(MotionEvent.ACTION_POINTER_UP or (i shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), now)
         ptrs.removeAt(i)

@@ -43,22 +43,41 @@ object Theme {
 
 /** Human names for what the engine reports. Linux gamepad codes, as the Vader 5 Pro sends them over Bluetooth. */
 object Labels {
-    private val keys = mapOf(
+    private val fallbackKeys = mapOf(
         304 to "A", 305 to "B", 306 to "C", 307 to "X", 308 to "Y", 309 to "Z",
         310 to "LB", 311 to "RB", 312 to "LT", 313 to "RT", 314 to "VIEW", 315 to "MENU",
         316 to "HOME", 317 to "L3", 318 to "R3", 544 to "↑", 545 to "↓", 546 to "←", 547 to "→",
         158 to "BACK", 172 to "HOME", 139 to "MENU"
     )
+    private val pretty = mapOf(
+        "BUTTON_A" to "A", "BUTTON_B" to "B", "BUTTON_C" to "C", "BUTTON_X" to "X", "BUTTON_Y" to "Y", "BUTTON_Z" to "Z",
+        "BUTTON_L1" to "LB", "BUTTON_R1" to "RB", "BUTTON_L2" to "LT", "BUTTON_R2" to "RT",
+        "BUTTON_THUMBL" to "L3", "BUTTON_THUMBR" to "R3", "BUTTON_SELECT" to "VIEW", "BUTTON_START" to "MENU",
+        "BUTTON_MODE" to "HOME", "BACK" to "BACK", "HOME" to "HOME", "MENU" to "MENU",
+        "DPAD_UP" to "↑", "DPAD_DOWN" to "↓", "DPAD_LEFT" to "←", "DPAD_RIGHT" to "→"
+    )
+
+    private fun keyNames(): JSONObject = Link.status.optJSONObject("kn") ?: JSONObject()
+    private fun axisNames(): JSONObject = Link.status.optJSONObject("an") ?: JSONObject()
+    fun axisName(code: Int): String = axisNames().optString(code.toString())
 
     fun of(bind: String): String {
         if (bind.isEmpty()) return "?"
         if (bind[0] == 'K') {
             val c = bind.substring(1).toIntOrNull() ?: return bind
-            return keys[c] ?: if (c in 0x2c0..0x2ff) "P${c - 0x2c0 + 1}" else "K$c"
+            val n = keyNames().optString(c.toString())
+            if (n.isNotEmpty()) return pretty[n] ?: n.removePrefix("BUTTON_")
+            return fallbackKeys[c] ?: if (c in 0x2c0..0x2ff) "P${c - 0x2c0 + 1}" else "K$c"
         }
         if (bind[0] == 'A' && bind.length >= 3) {
             val c = bind.substring(1, bind.length - 1).toIntOrNull() ?: return bind
             val plus = bind.last() == '+'
+            when (axisName(c)) {
+                "LTRIGGER", "BRAKE" -> return "LT"
+                "RTRIGGER", "GAS" -> return "RT"
+                "HAT_X" -> return if (plus) "→" else "←"
+                "HAT_Y" -> return if (plus) "↓" else "↑"
+            }
             return when (c) {
                 16 -> if (plus) "→" else "←"
                 17 -> if (plus) "↓" else "↑"
@@ -70,7 +89,42 @@ object Labels {
         return bind
     }
 
-    fun stickName(ax: Int): String = when (ax) { 0, 1 -> "L-STICK"; 3, 4, 2, 5 -> "R-STICK"; else -> "STICK" }
+    /** Which code goes with this one to make a stick (X↔Y, Z↔RZ, RX↔RY), using the pad's real layout. */
+    fun stickPair(code: Int): Pair<Int, Int> {
+        val partner = mapOf("X" to "Y", "Y" to "X", "Z" to "RZ", "RZ" to "Z", "RX" to "RY", "RY" to "RX")
+        val n = axisName(code)
+        val pn = partner[n]
+        if (pn != null) {
+            val an = axisNames()
+            for (k in an.keys()) if (an.optString(k) == pn) {
+                val other = k.toInt()
+                val horizontal = n == "X" || n == "Z" || n == "RX"
+                return if (horizontal) code to other else other to code
+            }
+        }
+        return when (code) { 0, 1 -> 0 to 1; 3, 4 -> 3 to 4; 2, 5 -> 2 to 5; else -> if (code % 2 == 0) code to code + 1 else code - 1 to code }
+    }
+
+    fun isTriggerOrHat(code: Int): Boolean = axisName(code) in setOf("LTRIGGER", "RTRIGGER", "BRAKE", "GAS", "HAT_X", "HAT_Y")
+
+    fun stickName(ax: Int): String = when (axisName(ax)) {
+        "X", "Y" -> "L-STICK"
+        "Z", "RZ", "RX", "RY" -> "R-STICK"
+        else -> when (ax) { 0, 1 -> "L-STICK"; 3, 4, 2, 5 -> "R-STICK"; else -> "STICK" }
+    }
+
+    /** Raw code Android calls `name` (e.g. BUTTON_A), or the usual default. */
+    fun codeFor(name: String, def: Int): Int {
+        val kn = keyNames()
+        for (k in kn.keys()) if (kn.optString(k) == name) return k.toInt()
+        return def
+    }
+
+    fun axisFor(vararg names: String): Int? {
+        val an = axisNames()
+        for (n in names) for (k in an.keys()) if (an.optString(k) == n) return k.toInt()
+        return null
+    }
 }
 
 /** Saved layouts, one per game package. */
