@@ -38,10 +38,10 @@ class AppLink(private val engine: Engine, private val token: String) {
                 val m = try { JSONObject(line) } catch (_: Exception) { continue }
                 when (m.optString("type")) {
                     "profiles" -> engine.setProfiles(m.optJSONObject("data") ?: JSONObject())
-                    "enable" -> engine.setEnabled(m.optBoolean("on", true))
+                    "enable" -> engine.changeEnabled(m.optBoolean("on", true))
                     "learn" -> engine.learn = m.optBoolean("on", false)
                     "watch" -> watch = m.optBoolean("on", false)
-                    "grab" -> engine.setGrab(m.optBoolean("on", true))
+                    "grab" -> engine.changeGrab(m.optBoolean("on", true))
                     "stop" -> { engine.touch.releaseAll(); System.exit(0) }
                 }
             }
@@ -49,7 +49,7 @@ class AppLink(private val engine: Engine, private val token: String) {
         } finally {
             if (sock === s) {
                 out = null; watch = false; engine.learn = false
-                if (!engine.enabled) engine.setEnabled(true) // never leave mapping off if the editor died
+                if (!engine.enabled) engine.changeEnabled(true) // never leave mapping off if the editor died
             }
             try { s.close() } catch (_: Exception) {}
         }

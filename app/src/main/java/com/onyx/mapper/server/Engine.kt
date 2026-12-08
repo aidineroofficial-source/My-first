@@ -74,9 +74,9 @@ class Engine(val touch: Touch) {
         els = (0 until arr.length()).map { El(arr.getJSONObject(it)) }
     }
 
-    @Synchronized fun setEnabled(on: Boolean) { enabled = on; resetTouches() }
+    @Synchronized fun changeEnabled(on: Boolean) { enabled = on; resetTouches() }
 
-    fun setGrab(on: Boolean) {
+    fun changeGrab(on: Boolean) {
         if (grab == on) return
         grab = on
         synchronized(this) { resetTouches() }
