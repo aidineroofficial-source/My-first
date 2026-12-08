@@ -1,0 +1,50 @@
+{
+  "title": "Her ask 10s",
+  "bpm": 120, "bars": 5, "beatsPerBar": 4, "tail": 0, "length": 10.0,
+  "vibe": "minimal",
+  "key": "A minor",
+  "signature": "her real line, When would u wanna hang, lifts out of the phone as the last card and catches the light",
+  "cues": { "drop": "B8", "logo": "B16" },
+  "sections": [
+    { "name": "claim", "from": "bar0", "to": "bar1", "energy": 0.2 },
+    { "name": "proof", "from": "bar1", "to": "bar3", "energy": 0.2 },
+    { "name": "count", "from": "bar3", "to": "bar4", "energy": 0.2 },
+    { "name": "end",   "from": "bar4", "to": "bar5", "energy": 0.2 }
+  ],
+  "shots": [
+    { "id": "s1", "from": "B0", "to": "B4",
+      "screen": "lit pink studio ground, turning sunburst, two blobs; 'From hey / to hang.' pops word by word, a white stroke draws under it, a cursor selects 'hang.' and it inverts",
+      "motion": "words pop 60ms apart (back.out), stroke draws 0.05-0.75s, cursor glides in at 0.6s, selection drags at 1.1s, title zooms out at 1.75s",
+      "sound": "whoosh as the ground blooms, click on the selection" },
+    { "id": "s2", "from": "B4", "to": "B12",
+      "screen": "the real chat (face and name destroyed) on a glass phone; three of the real bubbles lift out as cards, his two lines then her ask",
+      "motion": "phone pops in at 2.0s and slowly turns while the chat scrolls; cards pop at 2.75, 3.5 and 4.25s and stack, older ones step back; ring and light sweep on her card at 4.6s; all unpop at 5.75s",
+      "sound": "whoosh on the phone, pop on each card, shimmer on the sweep" },
+    { "id": "s3", "from": "B12", "to": "B16",
+      "screen": "a huge counter 1 to 15 (the 15 messages in the screenshot), 'messages.' under it, then 'She asked.'",
+      "motion": "count 6.0-6.8s and stop, stamp, 'She asked.' pops at 7.0s, zooms out at 7.75s",
+      "sound": "ticks while it counts, pop on 'She asked.'" },
+    { "id": "s4", "from": "B16", "to": "bar5",
+      "screen": "end card: F*ck Date Accelerator, then a glass pill 'Link in bio'",
+      "motion": "title pops at 8.0s, pill pops at 8.6s, holds while the ground keeps turning",
+      "sound": "one hit as the title lands" }
+  ],
+  "sfx": [
+    { "type": "whoosh", "at": "0.05", "event": "ground blooms and the first word pops" },
+    { "type": "click",  "at": "1.1",  "event": "cursor selects hang." },
+    { "type": "whoosh", "at": "2.0",  "event": "phone pops in" },
+    { "type": "pop",    "at": "2.75", "event": "first card lifts out" },
+    { "type": "pop",    "at": "3.5",  "event": "second card lifts out" },
+    { "type": "pop",    "at": "4.25", "event": "her card lifts out" },
+    { "type": "shimmer","at": "4.6",  "event": "ring and light sweep on her card" },
+    { "type": "whoosh", "at": "5.75", "event": "phone and cards unpop" },
+    { "type": "tick",   "at": "6.0",  "event": "counter starts" },
+    { "type": "tick",   "at": "6.2",  "event": "counter running" },
+    { "type": "tick",   "at": "6.4",  "event": "counter running" },
+    { "type": "tick",   "at": "6.6",  "event": "counter running" },
+    { "type": "pop",    "at": "6.8",  "event": "counter stops and stamps" },
+    { "type": "pop",    "at": "7.0",  "event": "She asked. pops" },
+    { "type": "hit",    "at": "logo", "event": "the title lands" },
+    { "type": "pop",    "at": "8.6",  "event": "Link in bio pill pops" }
+  ]
+}

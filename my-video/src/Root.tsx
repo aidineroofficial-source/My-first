@@ -1,6 +1,7 @@
 import { CalculateMetadataFunction, Composition } from "remotion";
 import { ChatVideo, ChatVideoProps, chatDuration } from "./ChatVideo";
 import { HerAsk } from "./HerAsk";
+import { HerAsk10 } from "./HerAsk10";
 
 const calculateMetadata: CalculateMetadataFunction<ChatVideoProps> = ({ props }) => {
   return { durationInFrames: chatDuration(props.messages) };
@@ -9,6 +10,7 @@ const calculateMetadata: CalculateMetadataFunction<ChatVideoProps> = ({ props })
 export const RemotionRoot: React.FC = () => {
   return (
     <>
+      <Composition id="HerAsk10" component={HerAsk10} durationInFrames={300} fps={30} width={1080} height={1920} />
       <Composition id="HerAsk" component={HerAsk} durationInFrames={150} fps={30} width={1080} height={1920} />
       <Composition
         id="TextGameBreakdown"
