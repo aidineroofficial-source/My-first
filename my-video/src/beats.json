@@ -1,0 +1,121 @@
+{
+  "bpm": 120,
+  "beatsPerBar": 4,
+  "bars": 5,
+  "spb": 0.5,
+  "music": 10,
+  "tail": 0,
+  "length": 10,
+  "vibe": "driving",
+  "key": "A minor",
+  "seed": 7,
+  "cues": {
+    "drop": 2,
+    "logo": 4
+  },
+  "beats": [
+    0,
+    0.5,
+    1,
+    1.5,
+    2,
+    2.5,
+    3,
+    3.5,
+    4,
+    4.5,
+    5,
+    5.5,
+    6,
+    6.5,
+    7,
+    7.5,
+    8,
+    8.5,
+    9,
+    9.5,
+    10
+  ],
+  "sections": [
+    {
+      "name": "build",
+      "a": 0,
+      "b": 2,
+      "energy": 0.55,
+      "riser": true,
+      "drop": false
+    },
+    {
+      "name": "drop",
+      "a": 2,
+      "b": 4,
+      "energy": 1,
+      "riser": false,
+      "drop": true
+    },
+    {
+      "name": "tail",
+      "a": 4,
+      "b": 10,
+      "energy": 0.2,
+      "riser": false,
+      "drop": false
+    }
+  ],
+  "sfx": [
+    {
+      "type": "whoosh",
+      "t": 0.1,
+      "at": "B0+0.1",
+      "event": "camera starts down the chat"
+    },
+    {
+      "type": "riser",
+      "t": 2,
+      "at": "B4",
+      "event": "builds into the push on her line"
+    },
+    {
+      "type": "pop",
+      "t": 2.5,
+      "at": "B5",
+      "event": "She asked. stamp lands"
+    },
+    {
+      "type": "hit",
+      "t": 4,
+      "at": "logo",
+      "event": "the title lands"
+    }
+  ],
+  "shots": [
+    {
+      "id": "s1",
+      "a": 0,
+      "b": 2,
+      "from": "B0",
+      "to": "B4"
+    },
+    {
+      "id": "s2",
+      "a": 2,
+      "b": 4,
+      "from": "B4",
+      "to": "B8"
+    },
+    {
+      "id": "s3",
+      "a": 4,
+      "b": 5,
+      "from": "B8",
+      "to": "bar2+1.0"
+    },
+    {
+      "id": "s4",
+      "a": 5,
+      "b": 10,
+      "from": "bar2+1.0",
+      "to": "10.0"
+    }
+  ]
+}
