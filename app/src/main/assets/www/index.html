@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Onyx Depth</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<video id="cam" playsinline muted></video>
+
+<div id="hud">
+  <span id="dot"></span><span id="status">Starting…</span>
+  <span id="stats"></span>
+</div>
+
+<button id="menuBtn" aria-label="Menu">
+  <svg viewBox="0 0 24 24" width="22" height="22"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+</button>
+
+<div id="panel" class="hidden">
+  <div class="title">ONYX <b>DEPTH</b></div>
+
+  <div class="label">Show</div>
+  <div class="seg" id="segScene">
+    <button data-v="room">3D Room</button>
+    <button data-v="photo">Photo</button>
+  </div>
+  <div class="row" id="photoBtns">
+    <button id="pickBtn" class="btn accent">Choose photo</button>
+    <button id="sampleBtn" class="btn">Sample</button>
+  </div>
+
+  <div class="label">Tracking</div>
+  <div class="seg" id="segTrack">
+    <button data-v="face">Face</button>
+    <button data-v="tilt">Tilt</button>
+    <button data-v="touch">Touch</button>
+  </div>
+
+  <div id="sliders"></div>
+
+  <div class="toggles" id="toggles"></div>
+
+  <details>
+    <summary>Calibration</summary>
+    <div id="advSliders"></div>
+    <div class="toggles" id="advToggles"></div>
+    <p class="hint">If moving your head right makes the scene move the wrong way, flip Invert X (or Invert Y for up/down).</p>
+  </details>
+
+  <div class="row">
+    <button id="recenterBtn" class="btn">Recenter</button>
+    <button id="closeBtn" class="btn accent">Done</button>
+  </div>
+</div>
+
+<div id="busy" class="hidden"><div class="spin"></div><div id="busyText">Working…</div></div>
+<div id="toast" class="hidden"></div>
+
+<input type="file" id="file" accept="image/*" hidden>
+<script type="module" src="app.js"></script>
+</body>
+</html>
