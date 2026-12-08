@@ -191,8 +191,8 @@ class MainActivity : Activity() {
         startEngineBtn.text = "Starting…"
         EngineStarter.start(this) { ok, out ->
             startEngineBtn.text = "Start engine with Shizuku"
-            engineOut.visibility = if (out.isNotBlank() && !ok) View.VISIBLE else View.GONE
-            engineOut.text = out
+            engineOut.visibility = if (!ok) View.VISIBLE else View.GONE
+            engineOut.text = out.ifBlank { "(the engine printed nothing — it never launched)" }
             Toast.makeText(this, if (ok) "Engine started" else "Engine didn't start — see details", Toast.LENGTH_SHORT).show()
         }
     }
