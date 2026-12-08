@@ -49,6 +49,9 @@ class Engine(val touch: Touch) {
         var tx = 0f; var ty = 0f      // where the finger should be
         var fx = 0f; var fy = 0f      // where the finger is (eased toward the target)
         var sx = 0f; var sy = 0f      // smoothed stick
+        var bx = 0f; var by = 0f      // camera base point (finger = base + stick offset)
+        var peak = 0f                 // strongest push since the finger went down
+        var lockout = false           // lifted on release; wait for the stick to settle
     }
 
     private val keys = HashSet<Int>()
@@ -187,36 +190,76 @@ class Engine(val touch: Touch) {
                     e.fy += (e.ty - e.fy) * kFinger
                     touch.set(e.pid, e.fx, e.fy)
                 }
-                "cam" -> if (e.mode == "swipe") tickCam(e, dt, now, kStick) else tickCamStick(e, kFinger)
+                "cam" -> if (e.mode == "swipe") tickCam(e, dt, now, kStick) else tickCamStick(e, dt, kFinger)
             }
         }
         touch.flush() // one MOVE carrying every finger, every 4 ms
     }
 
-    /** Camera in stick mode: exactly like the left joystick — finger rests on the camera area and follows the stick. */
-    private fun tickCamStick(e: El, kFinger: Float) {
+    /**
+     * Camera in stick mode (hybrid):
+     *  - finger = base + stick offset, gliding like the left joystick (precise aiming)
+     *  - pushed past ~85%, the base keeps sliding that way → the camera keeps turning while held
+     *  - out of room: a new finger lands on the far side BEFORE the old one lifts (no gap, no chop)
+     *  - stick snapping back: lift at once so the camera stays where you left it
+     */
+    private fun tickCamStick(e: El, dt: Float, kFinger: Float) {
         val x = axes[e.ax] ?: 0f
         val y = axes[e.ay] ?: 0f
         val mag = hypot(x, y)
         val s = shaped(mag)
         val cx = e.x * screenW
         val cy = e.y * screenH
-        if (enabled && s > 0f) {
-            val hw = e.w * screenW / 2f
-            val hh = e.h * screenH / 2f
-            val reach = e.sens.coerceIn(0.2f, 3f) / 3f // speed slider = how far the finger travels
-            e.tx = cx + x / mag * s * hw * reach * 1.0f
-            e.ty = cy + y / mag * s * hh * reach * 1.0f
-            if (e.pid < 0) {
-                e.pid = touch.down(cx, cy)
-                e.fx = cx; e.fy = cy
-            }
-            e.fx += (e.tx - e.fx) * kFinger
-            e.fy += (e.ty - e.fy) * kFinger
-            touch.set(e.pid, e.fx, e.fy)
-        } else if (e.pid >= 0) {
-            touch.up(e.pid); e.pid = -1
+        val hw = e.w * screenW / 2f
+        val hh = e.h * screenH / 2f
+
+        if (!enabled || s <= 0f) {
+            if (e.pid >= 0) { touch.up(e.pid); e.pid = -1 }
+            e.lockout = false; e.peak = 0f
+            return
         }
+        if (e.lockout) return
+        val dx = x / mag; val dy = y / mag
+        val radius = minOf(hw, hh) * 0.55f
+
+        if (e.pid < 0) {
+            // Start a bit behind center (opposite the push) to leave room to travel.
+            e.bx = cx - dx * hw * 0.35f; e.by = cy - dy * hh * 0.35f
+            e.fx = e.bx; e.fy = e.by
+            e.pid = touch.down(e.bx, e.by)
+            e.peak = 0f
+        }
+
+        // Released: the stick is springing back toward center — lift now so the view doesn't swing back.
+        if (e.peak > 0.45f && s < e.peak - 0.38f) {
+            touch.up(e.pid); e.pid = -1; e.lockout = true
+            return
+        }
+        e.peak = maxOf(e.peak, s)
+
+        // Near the edge of the stick: keep turning by sliding the base.
+        if (s > 0.85f) {
+            val push = (s - 0.85f) / 0.15f
+            val speed = e.sens * screenW * 0.9f * push
+            e.bx += dx * speed * dt; e.by += dy * speed * dt
+        }
+        e.tx = e.bx + dx * s * radius
+        e.ty = e.by + dy * s * radius
+        e.fx += (e.tx - e.fx) * kFinger
+        e.fy += (e.ty - e.fy) * kFinger
+
+        if (e.fx < cx - hw || e.fx > cx + hw || e.fy < cy - hh || e.fy > cy + hh) {
+            // Out of room: land a new finger on the far side first, then lift the old one.
+            val nx = (cx - dx * hw * 0.8f).coerceIn(cx - hw, cx + hw)
+            val ny = (cy - dy * hh * 0.8f).coerceIn(cy - hh, cy + hh)
+            val old = e.pid
+            e.pid = touch.down(nx, ny)
+            touch.up(old)
+            e.bx = nx - dx * s * radius; e.by = ny - dy * s * radius
+            e.fx = nx; e.fy = ny
+            return
+        }
+        touch.set(e.pid, e.fx, e.fy)
     }
 
     /**
