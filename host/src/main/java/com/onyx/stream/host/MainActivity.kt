@@ -96,7 +96,7 @@ class MainActivity : Activity() {
             "Lowest latency (show each frame instantly)" to 0,
             "Balanced (sync to TV refresh, newest frame)" to 1,
             "Smoothest (tiny buffer, perfectly even motion)" to 2), prefs.getInt("tvMode", 1))
-        for (v in listOf(codecSel, resSel, fpsSel, bitrateBar, fecBar, modeSel)) col.addView(v.view)
+        for (v in listOf(codecSel.view, resSel.view, fpsSel.view, bitrateBar.view, fecBar.view, modeSel.view)) col.addView(v)
 
         pacingBox = CheckBox(this).apply {
             text = "Packet pacing (smooths Wi-Fi bursts)"; setTextColor(Color.WHITE)
