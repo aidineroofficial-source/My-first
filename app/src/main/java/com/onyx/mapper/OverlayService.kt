@@ -299,7 +299,23 @@ class OverlayService : Service() {
         // Actions (top right)
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         fun gap() = View(this).apply { layoutParams = LinearLayout.LayoutParams((8 * d).toInt(), 1) }
-        bar.addView(chip("Clear") { lv.els.clear(); lv.selected = null; lv.awaiting = null; lv.invalidate() }); bar.addView(gap())
+        bar.addView(chip("Clear") {
+            val sel = lv.selected
+            if (sel == null) say("Tap a control first, then Clear removes just that one")
+            else { lv.els.remove(sel); lv.awaiting = null; lv.selected = null; lv.invalidate(); say("Removed") }
+        }); bar.addView(gap())
+        var armed = false
+        lateinit var clearAll: TextView
+        clearAll = chip("Clear all") {
+            if (!armed) {
+                armed = true; clearAll.text = "Tap again to clear all"
+                clearAll.postDelayed({ armed = false; clearAll.text = "Clear all" }, 2500)
+            } else {
+                armed = false; clearAll.text = "Clear all"
+                lv.els.clear(); lv.selected = null; lv.awaiting = null; lv.invalidate(); say("Layout cleared")
+            }
+        }
+        bar.addView(clearAll); bar.addView(gap())
         bar.addView(chip("Cancel") { closeEditor(save = false) }); bar.addView(gap())
         bar.addView(chip("Save", primary = true) { closeEditor(save = true) })
         root.addView(bar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
@@ -408,12 +424,12 @@ class OverlayService : Service() {
         pn.addView(chip("Delete") { lv.els.remove(e); lv.awaiting = null; lv.selected = null; lv.invalidate() })
         if (e.optString("t") == "cam") {
             pn.addView(gap())
-            val modeChip = chip(if (e.optString("m", "stick") == "swipe") "Mode: Swipe" else "Mode: Stick") {}
+            val modeChip = chip(if (e.optString("m", "swipe") == "swipe") "Mode: Swipe" else "Mode: Stick") {}
             modeChip.setOnClickListener {
-                val next = if (e.optString("m", "stick") == "swipe") "stick" else "swipe"
+                val next = if (e.optString("m", "swipe") == "swipe") "stick" else "swipe"
                 e.put("m", next)
                 modeChip.text = if (next == "swipe") "Mode: Swipe" else "Mode: Stick"
-                say(if (next == "swipe") "Swipe: keeps turning while you hold the stick" else "Stick: works just like the left stick")
+                say(if (next == "swipe") "Swipe: keeps turning while you hold the stick" else "Stick: precise, but turns only as far as the finger can slide")
             }
             pn.addView(modeChip)
             pn.addView(gap())

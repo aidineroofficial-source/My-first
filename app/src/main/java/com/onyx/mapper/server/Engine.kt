@@ -39,7 +39,7 @@ class Engine(val touch: Touch) {
         val ay = o.optInt("ay", 1)
         val sens = o.optDouble("s", 1.0).toFloat()
         /** Camera mode: "stick" = finger follows the stick like the left joystick (default); "swipe" = continuous drag. */
-        val mode: String = o.optString("m", "stick")
+        val mode: String = o.optString("m", "swipe")
         var pid = -1
         var pressed = false
         var camX = 0f
@@ -190,7 +190,7 @@ class Engine(val touch: Touch) {
                     e.fy += (e.ty - e.fy) * kFinger
                     touch.set(e.pid, e.fx, e.fy)
                 }
-                "cam" -> if (e.mode == "swipe") tickCam(e, dt, now, kStick) else tickCamStick(e, dt, kFinger)
+                "cam" -> if (e.mode == "stick") tickCamStick(e, dt, kFinger) else tickCam(e, dt, now, kStick)
             }
         }
         touch.flush() // one MOVE carrying every finger, every 4 ms
@@ -263,9 +263,11 @@ class Engine(val touch: Touch) {
     }
 
     /**
-     * Camera: drag at a speed set by the (smoothed) stick. At the edge of the area, the finger is lifted
-     * and put straight back on the OPPOSITE side along the direction of travel, giving the longest
-     * possible run before the next reset — that's what kills the chop when turning diagonally.
+     * Camera (swipe, the original feel): the finger drags at a speed set by the smoothed stick, so the view
+     * keeps turning while you hold it. Smoothness fixes:
+     *  - the finger starts in the camera area but may travel almost the whole screen → far fewer re-grips
+     *  - re-grip lands the new finger BEFORE lifting the old one → the game never sees "no finger"
+     *  - one batched move every 4 ms from a filtered stick → constant speed at every angle
      */
     private fun tickCam(e: El, dt: Float, now: Long, kStick: Float) {
         val rx = axes[e.ax] ?: 0f
@@ -279,27 +281,31 @@ class Engine(val touch: Touch) {
         val cy = e.y * screenH
         val hw = e.w * screenW / 2f
         val hh = e.h * screenH / 2f
+        val mx = screenW * 0.02f; val my = screenH * 0.03f   // travel limits: nearly the whole screen
         if (enabled && s > 0f && hypot(rx, ry) > deadzone * 0.8f) {
             e.lastActive = now
             val dx = x / mag; val dy = y / mag
             if (e.pid < 0) {
-                // Start opposite to the direction we're about to move.
-                e.camX = cx - dx * hw * 0.7f; e.camY = cy - dy * hh * 0.7f
+                // Start on the far side of the camera area from where we're heading: longest run.
+                e.camX = (cx - dx * hw * 0.8f); e.camY = (cy - dy * hh * 0.8f)
                 e.pid = touch.down(e.camX, e.camY)
                 return
             }
             val speed = e.sens * screenW * 1.1f * s
             e.camX += dx * speed * dt
             e.camY += dy * speed * dt
-            if (e.camX < cx - hw || e.camX > cx + hw || e.camY < cy - hh || e.camY > cy + hh) {
-                touch.up(e.pid)
-                e.camX = (cx - dx * hw * 0.85f).coerceIn(cx - hw, cx + hw)
-                e.camY = (cy - dy * hh * 0.85f).coerceIn(cy - hh, cy + hh)
-                e.pid = touch.down(e.camX, e.camY)
+            if (e.camX < mx || e.camX > screenW - mx || e.camY < my || e.camY > screenH - my) {
+                // Out of screen: new finger first, then lift the old one — no gap.
+                val nx = (cx - dx * hw * 0.8f).coerceIn(mx, screenW - mx)
+                val ny = (cy - dy * hh * 0.8f).coerceIn(my, screenH - my)
+                val old = e.pid
+                e.pid = touch.down(nx, ny)
+                touch.up(old)
+                e.camX = nx; e.camY = ny
             } else {
                 touch.set(e.pid, e.camX, e.camY)
             }
-        } else if (e.pid >= 0 && now - e.lastActive > 50) {
+        } else if (e.pid >= 0 && now - e.lastActive > 40) {
             touch.up(e.pid); e.pid = -1; e.lastUp = now
             e.sx = 0f; e.sy = 0f
         }
