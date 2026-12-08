@@ -43,6 +43,7 @@ class MainActivity : Activity() {
     private lateinit var bitrateBar: Slider
     private lateinit var fecBar: Slider
     private lateinit var pacingBox: CheckBox
+    private lateinit var cropBox: CheckBox
     private lateinit var audioBox: CheckBox
     private val found = LinkedHashMap<String, String>()
 
@@ -88,7 +89,7 @@ class MainActivity : Activity() {
         col.addView(ipField)
 
         codecSel = Choice("Codec", listOf("H.264" to 0, "HEVC (sharper per Mbps, recommended for Fire TV 4K Max)" to 1), prefs.getInt("codec", 1))
-        resSel = Choice("Resolution", listOf("720p" to 720, "1080p" to 1080, "1440p (HEVC only)" to 1440, "Native phone resolution (HEVC only)" to 0), prefs.getInt("res", 1080))
+        resSel = Choice("Resolution", listOf("720p" to 720, "1080p" to 1080, "1440p (HEVC only)" to 1440, "Native (phone width, HEVC only)" to 0), prefs.getInt("res", 1080))
         fpsSel = Choice("Frame rate", listOf("60 fps" to 60, "90 fps" to 90, "120 fps (lowest latency)" to 120), prefs.getInt("fps", 60))
         bitrateBar = Slider("Bitrate", "Mbps", 5, 150, 5, prefs.getInt("br", 40))
         fecBar = Slider("Error correction (FEC)", "% extra packets", 0, 50, 5, prefs.getInt("fec", 20))
@@ -103,6 +104,12 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("pacing", true)
         }
         col.addView(pacingBox)
+        cropBox = CheckBox(this).apply {
+            text = "Crop phone side bars (zoom to fill the TV; for games that show black bars on your phone)"
+            setTextColor(Color.WHITE)
+            isChecked = prefs.getBoolean("crop", false)
+        }
+        col.addView(cropBox)
         audioBox = CheckBox(this).apply {
             text = "Send game sound to the TV"; setTextColor(Color.WHITE)
             isChecked = prefs.getBoolean("audio", true)
@@ -243,6 +250,7 @@ class MainActivity : Activity() {
             .putInt("fec", fecBar.value)
             .putInt("tvMode", modeSel.value)
             .putBoolean("pacing", pacingBox.isChecked)
+            .putBoolean("crop", cropBox.isChecked)
             .putBoolean("audio", audioBox.isChecked)
             .apply()
 
@@ -287,6 +295,7 @@ class MainActivity : Activity() {
             .putExtra("fec", p.getInt("fec", 20))
             .putExtra("tvMode", p.getInt("tvMode", 1))
             .putExtra("pacing", p.getBoolean("pacing", true))
+            .putExtra("crop", p.getBoolean("crop", false))
             .putExtra("audio", p.getBoolean("audio", true))
         startForegroundService(i)
         statusText.text = "Starting… now switch to your game."

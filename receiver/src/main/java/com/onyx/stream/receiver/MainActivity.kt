@@ -53,8 +53,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         root.addView(stats, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END))
         setContentView(root)
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> if (engine.videoW > 0) fitVideo(engine.videoW, engine.videoH) }
 
         engine = ReceiverEngine { w, h -> ui.post { fitVideo(w, h) } }
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.let {
+            engine.refreshHz = it.refreshRate
+            engine.vsyncOffsetNs = it.appVsyncOffsetNanos
+        }
         engine.start()
         lockWifi()
         ui.post(tick)
@@ -82,7 +88,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val rw = root.width; val rh = root.height
         if (rw == 0 || rh == 0 || w == 0 || h == 0) return
         val s = minOf(rw.toFloat() / w, rh.toFloat() / h)
-        video.layoutParams = FrameLayout.LayoutParams((w * s).toInt(), (h * s).toInt(), Gravity.CENTER)
+        val nw = (w * s).toInt(); val nh = (h * s).toInt()
+        val lp = video.layoutParams
+        if (lp != null && lp.width == nw && lp.height == nh) return // avoid layout loops
+        video.layoutParams = FrameLayout.LayoutParams(nw, nh, Gravity.CENTER)
     }
 
     private var lastBytes = 0L

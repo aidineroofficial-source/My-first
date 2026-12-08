@@ -9,8 +9,8 @@ android {
         applicationId = "com.onyx.stream.receiver"
         minSdk = 25
         targetSdk = 34
-        versionCode = 3
-        versionName = "2.1"
+        versionCode = 4
+        versionName = "3.0"
     }
     signingConfigs {
         create("onyx") {

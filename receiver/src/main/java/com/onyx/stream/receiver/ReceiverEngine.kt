@@ -90,11 +90,9 @@ class ReceiverEngine(private val onVideoSize: (Int, Int) -> Unit) {
     @Volatile private var surface: Surface? = null
     @Volatile private var surfaceChanged = false
     private val audio = AudioOut()
-    private val presenter = Presenter()
 
     fun start() {
         running = true
-        presenter.start()
         Thread(::netLoop, "onyx-net").start()
         Thread(::decodeLoop, "onyx-decode").start()
         Thread(::beaconLoop, "onyx-beacon").start()
@@ -102,7 +100,6 @@ class ReceiverEngine(private val onVideoSize: (Int, Int) -> Unit) {
 
     fun stop() {
         running = false
-        presenter.stop()
         try { sock?.close() } catch (_: Exception) {}
     }
 
@@ -379,131 +376,132 @@ class ReceiverEngine(private val onVideoSize: (Int, Int) -> Unit) {
         return true
     }
 
+    // ---- Moonlight-style split: one thread feeds the decoder, another waits on its output ----
+
+    @Volatile private var codec: MediaCodec? = null
+    @Volatile var refreshHz = 60f
+    @Volatile var vsyncOffsetNs = 0L
+    private val outQ = ArrayDeque<Int>()
+    private var outQCodec: MediaCodec? = null
+    private var lastRenderNs = 0L
+    private var vsyncThread: HandlerThread? = null
+
     private fun releaseCodec(c: MediaCodec?) {
-        presenter.detach()
+        synchronized(outQ) { outQ.clear(); outQCodec = null }
+        codec = null
         c ?: return
         try { c.stop() } catch (_: Exception) {}
         try { c.release() } catch (_: Exception) {}
     }
 
+    /** Input side: hands complete frames to the decoder. */
     private fun decodeLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
-        var codec: MediaCodec? = null
+        Thread(::outputLoop, "onyx-render").start()
+        startVsync()
         var cw = 0; var ch = 0; var cHevc = false
-        val info = MediaCodec.BufferInfo()
         while (running) {
             try {
                 if (surfaceChanged) {
                     surfaceChanged = false
                     releaseCodec(codec)
-                    codec = null; cw = 0; ch = 0
+                    cw = 0; ch = 0
                     decodeQ.clear()
                     if (surface != null) wantIdr = true
                 }
-                val item = decodeQ.poll(1, TimeUnit.MILLISECONDS)
-                if (item != null) {
-                    val s = surface
-                    if (item.key && s != null && (codec == null || item.w != cw || item.h != ch || item.hevc != cHevc)) {
-                        releaseCodec(codec)
-                        codec = makeDecoder(item.w, item.h, item.hevc, s)
-                        cw = item.w; ch = item.h; cHevc = item.hevc
-                        videoW = cw; videoH = ch; hevc = cHevc
-                        onVideoSize(cw, ch)
-                        item.csd?.let { queue(codec!!, it, MediaCodec.BUFFER_FLAG_CODEC_CONFIG) }
-                    }
-                    val c = codec
-                    if (c != null && !queue(c, item.data, 0)) wantIdr = true
+                val item = decodeQ.poll(5, TimeUnit.MILLISECONDS) ?: continue
+                val s = surface
+                var c = codec
+                if (item.key && s != null && (c == null || item.w != cw || item.h != ch || item.hevc != cHevc)) {
+                    releaseCodec(c)
+                    c = makeDecoder(item.w, item.h, item.hevc, s)
+                    cw = item.w; ch = item.h; cHevc = item.hevc
+                    videoW = cw; videoH = ch; hevc = cHevc
+                    onVideoSize(cw, ch)
+                    item.csd?.let { queue(c, it, MediaCodec.BUFFER_FLAG_CODEC_CONFIG) }
+                    codec = c
                 }
-                val c = codec
-                if (c != null) {
-                    while (true) {
-                        val o = c.dequeueOutputBuffer(info, 0)
-                        if (o >= 0) {
-                            if (info.size > 0 || info.presentationTimeUs > 0) {
-                                val ms = (System.nanoTime() / 1000 - info.presentationTimeUs) / 1000.0
-                                if (ms in 0.0..500.0) decodeMs = decodeMs * 0.9 + ms * 0.1
-                            }
-                            presenter.onOutput(c, o, mode)
-                        } else if (o == MediaCodec.INFO_TRY_AGAIN_LATER) break
-                    }
-                }
+                if (c != null && !queue(c, item.data, 0)) wantIdr = true
             } catch (e: Exception) {
                 releaseCodec(codec)
-                codec = null; cw = 0; ch = 0
+                cw = 0; ch = 0
                 wantIdr = true
                 try { Thread.sleep(50) } catch (_: InterruptedException) {}
             }
         }
         releaseCodec(codec)
+        vsyncThread?.quitSafely()
     }
 
-    /**
-     * Frame pacing like Moonlight's options.
-     * 0 = lowest latency: show the instant it's decoded.
-     * 1 = balanced: on each TV refresh show the newest frame (drop older), no tearing/judder.
-     * 2 = smoothest: on each TV refresh show the next frame in order (up to 2 buffered).
-     */
-    private inner class Presenter {
-        private val lock = Any()
-        private val q = ArrayDeque<Int>()
-        private var codec: MediaCodec? = null
-        private var thread: HandlerThread? = null
-        @Volatile private var active = false
-        private val cb = object : Choreographer.FrameCallback {
+    /** Output side: blocks on the decoder and shows each frame the moment it's ready. */
+    private fun outputLoop() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        val info = MediaCodec.BufferInfo()
+        while (running) {
+            val c = codec
+            if (c == null) { try { Thread.sleep(2) } catch (_: InterruptedException) {}; continue }
+            try {
+                val idx = c.dequeueOutputBuffer(info, 50_000)
+                if (idx < 0) continue
+                noteDecodeTime(info)
+                if (mode == 1) {
+                    // Balanced: queue (max 2) and let the vsync callback show one per refresh.
+                    synchronized(outQ) {
+                        if (outQCodec !== c) { outQ.clear(); outQCodec = c }
+                        while (outQ.size >= 2) { c.releaseOutputBuffer(outQ.removeFirst(), false); paceDrops.incrementAndGet() }
+                        outQ.addLast(idx)
+                    }
+                } else {
+                    // Grab the newest decoded frame, drop anything older.
+                    var last = idx
+                    while (true) {
+                        val n = c.dequeueOutputBuffer(info, 0)
+                        if (n < 0) break
+                        noteDecodeTime(info)
+                        c.releaseOutputBuffer(last, false); paceDrops.incrementAndGet()
+                        last = n
+                    }
+                    if (mode == 2) c.releaseOutputBuffer(last, 0L)          // smoothest: never dropped
+                    else c.releaseOutputBuffer(last, System.nanoTime())    // lowest latency: replaced if a newer frame lands this refresh
+                    shown.incrementAndGet()
+                }
+            } catch (_: Exception) {
+                try { Thread.sleep(2) } catch (_: InterruptedException) {}
+            }
+        }
+    }
+
+    private fun noteDecodeTime(info: MediaCodec.BufferInfo) {
+        if (info.presentationTimeUs <= 0) return
+        val ms = (System.nanoTime() / 1000 - info.presentationTimeUs) / 1000.0
+        if (ms in 0.0..500.0) decodeMs = decodeMs * 0.9 + ms * 0.1
+    }
+
+    private fun startVsync() {
+        val t = HandlerThread("onyx-vsync", Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        t.start(); vsyncThread = t
+        val cb = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
-                if (!active) return
-                vsync()
+                if (!running) return
+                val ft = frameTimeNanos - vsyncOffsetNs
+                val due = (800_000_000L / refreshHz.coerceAtLeast(24f)).toLong() // within 80% of a refresh
+                if (mode == 1 && ft - lastRenderNs >= due) {
+                    synchronized(outQ) {
+                        val c = outQCodec
+                        if (c != null && outQ.isNotEmpty()) {
+                            val i = outQ.removeFirst()
+                            try {
+                                c.releaseOutputBuffer(i, ft); lastRenderNs = ft; shown.incrementAndGet()
+                            } catch (_: Exception) {
+                                try { c.releaseOutputBuffer(i, false) } catch (_: Exception) {}
+                            }
+                        }
+                    }
+                }
                 Choreographer.getInstance().postFrameCallback(this)
             }
         }
-
-        fun start() {
-            val t = HandlerThread("onyx-vsync", Process.THREAD_PRIORITY_URGENT_DISPLAY)
-            t.start(); thread = t
-            active = true
-            Handler(t.looper).post { Choreographer.getInstance().postFrameCallback(cb) }
-        }
-
-        fun stop() { active = false; detach(); thread?.quitSafely() }
-
-        fun onOutput(c: MediaCodec, idx: Int, m: Int) {
-            if (m == 0) {
-                synchronized(lock) { flushLocked(true) }
-                c.releaseOutputBuffer(idx, true); shown.incrementAndGet()
-                return
-            }
-            synchronized(lock) {
-                codec = c
-                q.addLast(idx)
-                // Never hold more than a few buffers or the decoder would stall.
-                while (q.size > 3) { c.releaseOutputBuffer(q.removeFirst(), false); paceDrops.incrementAndGet() }
-            }
-        }
-
-        private fun vsync() {
-            synchronized(lock) {
-                val c = codec ?: return
-                if (q.isEmpty()) return
-                try {
-                    if (mode == 2) {
-                        c.releaseOutputBuffer(q.removeFirst(), true)
-                    } else {
-                        while (q.size > 1) { c.releaseOutputBuffer(q.removeFirst(), false); paceDrops.incrementAndGet() }
-                        c.releaseOutputBuffer(q.removeFirst(), true)
-                    }
-                    shown.incrementAndGet()
-                } catch (_: Exception) { q.clear() }
-            }
-        }
-
-        private fun flushLocked(render: Boolean) {
-            val c = codec ?: run { q.clear(); return }
-            while (q.isNotEmpty()) {
-                try { c.releaseOutputBuffer(q.removeFirst(), render) } catch (_: Exception) { q.clear() }
-            }
-        }
-
-        fun detach() { synchronized(lock) { q.clear(); codec = null } }
+        Handler(t.looper).post { Choreographer.getInstance().postFrameCallback(cb) }
     }
 }
 

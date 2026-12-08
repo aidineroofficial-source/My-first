@@ -83,6 +83,7 @@ class StreamService : Service() {
     private var paceMbps = 300
     private var tvMode = 1
     private var nativeRes = false
+    private var crop = false
     @Volatile private var audioSock: DatagramSocket? = null
     private val threads = ArrayList<Thread>()
     private val wifiLocks = ArrayList<WifiManager.WifiLock>()
@@ -110,6 +111,7 @@ class StreamService : Service() {
         pacing = intent.getBooleanExtra("pacing", true)
         tvMode = intent.getIntExtra("tvMode", 1)
         nativeRes = intent.getBooleanExtra("native", false)
+        crop = intent.getBooleanExtra("crop", false)
         // H.264 on TV chips tops out around 1080p; bigger pictures need HEVC.
         if (!hevc && (maxW > 1920 || maxH > 1080 || nativeRes)) { maxW = 1920; maxH = 1080; nativeRes = false }
         audio = intent.getBooleanExtra("audio", true) &&
@@ -199,16 +201,31 @@ class StreamService : Service() {
 
     // ---------- sizing / rotation ----------
 
-    private fun targetSize(): Pair<Int, Int> {
+    private fun displaySize(): Point {
         val d = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
         val pt = Point()
         @Suppress("DEPRECATION") d.getRealSize(pt)
-        // Fit inside the chosen box (TV decoders are happiest at <=1920x1080 for H.264).
-        val s = if (nativeRes) 1f else min(min(maxW.toFloat() / pt.x, maxH.toFloat() / pt.y), 1f)
-        val w = max(16, ((pt.x * s).toInt() / 16) * 16)
-        val h = max(16, ((pt.y * s).toInt() / 16) * 16)
-        return w to h
+        return pt
     }
+
+    /** What we encode: always a 16:9 landscape picture that matches the TV, so it fills the screen. */
+    private fun outSize(): Pair<Int, Int> {
+        if (nativeRes) {
+            val pt = displaySize()
+            val long = max(pt.x, pt.y)
+            return (long / 16 * 16) to ((long * 9 / 16) / 16 * 16)
+        }
+        return maxW to maxH
+    }
+
+    /** Capture size for crop mode: phone's shape, scaled so its short side matches the output height. */
+    private fun srcSize(outH: Int): Pair<Int, Int> {
+        val pt = displaySize()
+        val sc = min(1f, outH.toFloat() / min(pt.x, pt.y))
+        return (((pt.x * sc).toInt()) and 1.inv()) to (((pt.y * sc).toInt()) and 1.inv())
+    }
+
+    private var gl: GlCropper? = null
 
     private fun watchRotation() {
         val dm = getSystemService(DisplayManager::class.java)
@@ -217,8 +234,12 @@ class StreamService : Service() {
             override fun onDisplayRemoved(id: Int) {}
             override fun onDisplayChanged(id: Int) {
                 if (id != Display.DEFAULT_DISPLAY) return
-                val (w, h) = targetSize()
-                if (w != curW || h != curH) needReconfig = true
+                // Fit mode: Android letterboxes the rotated screen into our fixed 16:9 picture by
+                // itself, so nothing restarts. Crop mode: just resize the capture, encoder untouched.
+                val g = gl ?: return
+                val (sw, sh) = srcSize(curH)
+                g.setSource(sw, sh)
+                try { vd?.resize(sw, sh, resources.displayMetrics.densityDpi) } catch (_: Exception) {}
             }
         }
         dm.registerDisplayListener(l, main)
@@ -270,19 +291,22 @@ class StreamService : Service() {
         val dpi = resources.displayMetrics.densityDpi
         val info = MediaCodec.BufferInfo()
         while (running) {
-            val (w, h) = targetSize()
+            val (w, h) = outSize()
             val codec = makeEncoder(w, h)
             val surface = codec.createInputSurface()
             codec.start()
-            val v = vd
-            if (v == null) {
+            curW = w; curH = h; needReconfig = false
+            if (crop) {
+                val (sw, sh) = srcSize(h)
+                val g = GlCropper(surface, w, h, sw, sh)
+                gl = g
+                vd = p.createVirtualDisplay("OnyxStream", sw, sh, dpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, g.inputSurface, null, null)
+            } else {
+                // Zero-copy: screen goes straight into the encoder, letterboxed into 16:9.
                 vd = p.createVirtualDisplay("OnyxStream", w, h, dpi,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null)
-            } else {
-                v.resize(w, h, dpi)
-                v.surface = surface
             }
-            curW = w; curH = h; needReconfig = false
             var csd: ByteArray? = null
 
             while (running && !needReconfig) {
@@ -313,7 +337,9 @@ class StreamService : Service() {
                     }
                 }
             }
-            try { vd?.surface = null } catch (_: Exception) {}
+            try { vd?.release() } catch (_: Exception) {}
+            vd = null
+            gl?.release(); gl = null
             try { codec.stop() } catch (_: Exception) {}
             codec.release()
             surface.release()
