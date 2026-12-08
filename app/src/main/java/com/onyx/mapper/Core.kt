@@ -111,8 +111,9 @@ object Store {
     fun activationCommand(ctx: Context): String {
         val t = token(ctx)
         return "adb connect 127.0.0.1:5555 >/dev/null; adb -s 127.0.0.1:5555 shell " +
-            "\"pkill -f com.onyx.mapper.server; appops set com.onyx.mapper SYSTEM_ALERT_WINDOW allow; " +
-            "CLASSPATH=\\\$(pm path com.onyx.mapper | cut -d: -f2) nohup app_process / com.onyx.mapper.server.Server $t >/dev/null 2>&1 &\""
+            "\"pkill -f mapper.server.Server 2>/dev/null; appops set com.onyx.mapper SYSTEM_ALERT_WINDOW allow; " +
+            "CLASSPATH=\\\$(pm path com.onyx.mapper | head -1 | cut -d: -f2) nohup app_process / com.onyx.mapper.server.Server $t " +
+            ">/data/local/tmp/onyx_mapper.out 2>&1 & sleep 2; cat /data/local/tmp/onyx_mapper.out; cat /data/local/tmp/onyx_mapper.log 2>/dev/null\""
     }
 }
 

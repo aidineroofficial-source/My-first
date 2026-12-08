@@ -139,7 +139,25 @@ class OverlayService : Service() {
                     p.x = px + dx.toInt(); p.y = py + dy.toInt()
                     try { wm.updateViewLayout(v, p) } catch (_: Exception) {}
                 }
-                MotionEvent.ACTION_UP -> if (!moved) { if (editor == null) openEditor() else closeEditor(save = true) }
+                MotionEvent.ACTION_UP -> if (!moved) {
+                    v.animate().scaleX(0.85f).scaleY(0.85f).setDuration(70).withEndAction {
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+                    }.start()
+                    if (editor == null) openEditor() else closeEditor(save = true)
+                } else {
+                    // Glide to the nearest screen edge.
+                    val pt = android.graphics.Point()
+                    @Suppress("DEPRECATION")
+                    getSystemService(android.hardware.display.DisplayManager::class.java).getDisplay(0).getRealSize(pt)
+                    val target = if (p.x + size / 2 < pt.x / 2) (8 * d).toInt() else pt.x - size - (8 * d).toInt()
+                    val from = p.x
+                    android.animation.ValueAnimator.ofInt(from, target).apply {
+                        duration = 220
+                        interpolator = android.view.animation.DecelerateInterpolator()
+                        addUpdateListener { a -> p.x = a.animatedValue as Int; try { wm.updateViewLayout(v, p) } catch (_: Exception) {} }
+                        start()
+                    }
+                }
             }
             true
         }
@@ -178,6 +196,70 @@ class OverlayService : Service() {
         setOnClickListener { onClick() }
     }
 
+    /** A glowing orb in the dock. Drag it out onto the game to create that control. */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun orb(label: String, sub: String, type: String, lv: LayoutView): View {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+        val ball = TextView(this).apply {
+            text = label; gravity = Gravity.CENTER; textSize = 13f; setTextColor(Color.WHITE)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            background = when (type) {
+                "stick" -> android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(Color.argb(90, 34, 211, 238)); setStroke((2 * d).toInt(), Theme.CYAN)
+                }
+                "cam" -> android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = 14 * d; setColor(Color.argb(70, 139, 92, 246)); setStroke((2 * d).toInt(), Theme.VIOLET)
+                }
+                else -> android.graphics.drawable.GradientDrawable(
+                    android.graphics.drawable.GradientDrawable.Orientation.TL_BR, intArrayOf(Theme.VIOLET, Color.parseColor("#4C1D95"))
+                ).apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setStroke((2 * d).toInt(), Color.WHITE) }
+            }
+            elevation = 8 * d
+        }
+        box.addView(ball, LinearLayout.LayoutParams((50 * d).toInt(), (50 * d).toInt()))
+        box.addView(TextView(this).apply {
+            text = sub; setTextColor(Color.WHITE); textSize = 10f; gravity = Gravity.CENTER
+            setPadding(0, (3 * d).toInt(), 0, 0)
+        })
+        var drag: JSONObject? = null
+        box.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val el = newElement(type)
+                    lv.els.add(el); lv.selected = el; lv.awaiting = null
+                    lv.dragTo(el, e.rawX, e.rawY)
+                    drag = el
+                    box.animate().scaleX(1.15f).scaleY(1.15f).setDuration(120).start()
+                }
+                MotionEvent.ACTION_MOVE -> drag?.let { lv.dragTo(it, e.rawX, e.rawY) }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    box.animate().scaleX(1f).scaleY(1f).setDuration(160).start()
+                    drag?.let { listen(lv, it) }
+                    drag = null
+                }
+            }
+            true
+        }
+        return box
+    }
+
+    private fun newElement(type: String): JSONObject {
+        val e = JSONObject().put("t", type)
+        when (type) {
+            "btn" -> e.put("r", 0.038).put("b", "")
+            "stick" -> e.put("r", 0.1).put("ax", 0).put("ay", 1)
+            "cam" -> e.put("w", 0.42).put("h", 0.55).put("s", 1.0).put("ax", 3).put("ay", 4)
+        }
+        return e.put("x", 0.5).put("y", 0.5)
+    }
+
+    private fun listen(lv: LayoutView, e: JSONObject) {
+        lv.selected = e
+        lv.awaiting = e
+        say(if (e.optString("t") == "btn") "Now press the Vader button for this spot" else "Now move the stick that should drive this")
+    }
+
     private fun openEditor() {
         val pkg = Link.fg()
         if (!Link.connected) { Toast.makeText(this, "Engine not running — open Onyx Mapper and activate it", Toast.LENGTH_LONG).show(); return }
@@ -187,32 +269,47 @@ class OverlayService : Service() {
         Link.send(JSONObject().put("type", "enable").put("on", false))
         Link.send(JSONObject().put("type", "learn").put("on", true))
 
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.argb(70, 0, 0, 0)) }
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.argb(60, 0, 0, 0)); alpha = 0f }
         val lv = LayoutView(this, edit = true)
         val prof = Store.profile(this, pkg)
         val arr = prof.optJSONArray("els") ?: JSONArray()
         for (i in 0 until arr.length()) lv.els.add(JSONObject(arr.getJSONObject(i).toString()))
         lv.onSelect = { showPanel(it) }
+        lv.onTapElement = { listen(lv, it) }
         root.addView(lv, FrameLayout.LayoutParams(-1, -1))
 
+        // Dock with draggable orbs (left edge)
+        val dock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            setPadding((10 * d).toInt(), (14 * d).toInt(), (10 * d).toInt(), (14 * d).toInt())
+            background = Theme.pill(this@OverlayService, Color.argb(215, 14, 14, 22), 28f)
+            elevation = 10 * d
+        }
+        dock.addView(orb("A", "Button", "btn", lv))
+        dock.addView(View(this), LinearLayout.LayoutParams(1, (14 * d).toInt()))
+        dock.addView(orb("◉", "Joystick", "stick", lv))
+        dock.addView(View(this), LinearLayout.LayoutParams(1, (14 * d).toInt()))
+        dock.addView(orb("⌖", "Camera", "cam", lv))
+        root.addView(dock, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL).apply { leftMargin = (16 * d).toInt() })
+
+        // Actions (top right)
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         fun gap() = View(this).apply { layoutParams = LinearLayout.LayoutParams((8 * d).toInt(), 1) }
-        bar.addView(chip("+ Button") { add(lv, "btn") }); bar.addView(gap())
-        bar.addView(chip("+ Joystick") { add(lv, "stick") }); bar.addView(gap())
-        bar.addView(chip("+ Camera") { add(lv, "cam") }); bar.addView(gap())
+        bar.addView(chip("Clear") { lv.els.clear(); lv.selected = null; lv.awaiting = null; lv.invalidate() }); bar.addView(gap())
         bar.addView(chip("Cancel") { closeEditor(save = false) }); bar.addView(gap())
         bar.addView(chip("Save", primary = true) { closeEditor(save = true) })
-        val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(bar) }
-        root.addView(scroll, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = (14 * d).toInt() })
+        root.addView(bar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
+            topMargin = (14 * d).toInt(); rightMargin = (16 * d).toInt()
+        })
 
         val b = TextView(this).apply {
             setTextColor(Color.WHITE); textSize = 13f; gravity = Gravity.CENTER
-            setPadding((14 * d).toInt(), (6 * d).toInt(), (14 * d).toInt(), (6 * d).toInt())
-            background = Theme.pill(this@OverlayService, Color.argb(200, 10, 10, 16), 14f)
+            setPadding((16 * d).toInt(), (8 * d).toInt(), (16 * d).toInt(), (8 * d).toInt())
+            background = Theme.pill(this@OverlayService, Color.argb(210, 10, 10, 16), 16f)
         }
         banner = b
-        root.addView(b, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = (66 * d).toInt() })
-        say("Editing ${appName(pkg)} — drag to move, drag the round handle to resize")
+        root.addView(b, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = (16 * d).toInt() })
+        say("${appName(pkg)} · drag an orb onto the game, or just press a Vader button")
 
         val pn = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
@@ -224,42 +321,72 @@ class OverlayService : Service() {
         root.addView(pn, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = (18 * d).toInt() })
 
         wm.addView(root, fullParams(true))
+        root.animate().alpha(1f).setDuration(180).start()
         editor = root
         editView = lv
     }
 
-    private fun say(t: String) { banner?.text = t }
-
-    private fun add(lv: LayoutView, type: String) {
-        val e = JSONObject().put("t", type)
-        when (type) {
-            "btn" -> e.put("x", 0.75).put("y", 0.6).put("r", 0.04).put("b", "")
-            "stick" -> e.put("x", 0.17).put("y", 0.68).put("r", 0.1).put("ax", 0).put("ay", 1)
-            "cam" -> e.put("x", 0.66).put("y", 0.42).put("w", 0.5).put("h", 0.62).put("s", 1.0).put("ax", 3).put("ay", 4)
-        }
-        lv.els.add(e)
-        lv.selected = e
-        lv.awaiting = e
-        say(if (type == "btn") "Press the Vader button for this spot" else "Move the stick that should control this")
+    private fun say(t: String) {
+        val b = banner ?: return
+        b.text = t
+        b.alpha = 0.4f; b.animate().alpha(1f).setDuration(160).start()
     }
 
+    private fun stickPair(code: Int): Pair<Int, Int> =
+        when (code) { 0, 1 -> 0 to 1; 3, 4 -> 3 to 4; 2, 5 -> 2 to 5; else -> if (code % 2 == 0) code to code + 1 else code - 1 to code }
+
+    /** Smart mapping: binds whatever is waiting, otherwise creates or highlights controls by itself. */
     private fun onRaw(id: String) {
         val lv = editView ?: return
-        val e = lv.awaiting ?: return
-        if (e.optString("t") == "btn") {
-            e.put("b", id)
-            say("Bound to ${Labels.of(id)} — drag it onto the game's button")
-        } else {
-            if (!id.startsWith("A")) return
-            val code = id.substring(1, id.length - 1).toIntOrNull() ?: return
-            if (code == 16 || code == 17) return // d-pad, not a stick
-            val pair = when (code) { 0, 1 -> 0 to 1; 3, 4 -> 3 to 4; 2, 5 -> 2 to 5; else -> if (code % 2 == 0) code to code + 1 else code - 1 to code }
-            e.put("ax", pair.first).put("ay", pair.second)
-            say("${Labels.stickName(pair.first)} set — place it over the game's ${if (e.optString("t") == "cam") "camera area" else "joystick"}")
+        val isAxis = id.startsWith("A")
+        var code = -1
+        if (isAxis) code = id.substring(1, id.length - 1).toIntOrNull() ?: return
+        val isHat = code == 16 || code == 17
+        val centered = Link.status.optJSONArray("centered")?.let { a -> (0 until a.length()).map { a.getInt(it) }.toSet() } ?: emptySet()
+        // A centered axis that isn't the d-pad is a stick; triggers and d-pad act like buttons.
+        val isStick = isAxis && !isHat && (code in centered || (centered.isEmpty() && code in listOf(0, 1, 3, 4)))
+
+        val e = lv.awaiting
+        if (e != null) {
+            if (e.optString("t") == "btn") {
+                if (isStick) return
+                e.put("b", id)
+                say("Mapped to ${Labels.of(id)} ✓  drag it onto the game's button")
+            } else {
+                if (!isStick) return
+                val (ax, ay) = stickPair(code)
+                e.put("ax", ax).put("ay", ay)
+                say("${Labels.stickName(ax)} ✓  place it over the game's ${if (e.optString("t") == "cam") "camera area" else "joystick"}")
+            }
+            lv.awaiting = null
+            lv.flash(e); lv.haptic(); lv.invalidate()
+            showPanel(lv.selected)
+            return
         }
-        lv.awaiting = null
+
+        // Nothing waiting: highlight what's already mapped, or drop a new control in.
+        if (!isStick) {
+            val existing = lv.els.filter { it.optString("t") == "btn" && it.optString("b") == id }
+            if (existing.isNotEmpty()) { existing.forEach { lv.flash(it) }; say("${Labels.of(id)} is mapped here"); return }
+            val n = newElement("btn").put("b", id)
+            val k = lv.els.count { it.optString("t") == "btn" }
+            n.put("x", 0.55 + (k % 5) * 0.06).put("y", 0.3 + (k / 5 % 4) * 0.12)
+            lv.els.add(n); lv.selected = n; lv.flash(n); lv.haptic()
+            say("New ${Labels.of(id)} button — drag it onto the game")
+        } else {
+            val (ax, ay) = stickPair(code)
+            if (lv.els.any { (it.optString("t") == "stick" || it.optString("t") == "cam") && it.optInt("ax") == ax }) {
+                lv.els.filter { it.optInt("ax", -1) == ax && it.optString("t") != "btn" }.forEach { lv.flash(it) }
+                return
+            }
+            val isLeft = ax == 0
+            val n = newElement(if (isLeft) "stick" else "cam").put("ax", ax).put("ay", ay)
+            if (isLeft) n.put("x", 0.17).put("y", 0.68) else n.put("x", 0.66).put("y", 0.42)
+            lv.els.add(n); lv.selected = n; lv.flash(n); lv.haptic()
+            say(if (isLeft) "Joystick added for ${Labels.stickName(ax)} — place it over the game's stick"
+                else "Camera added for ${Labels.stickName(ax)} — size it over the look area")
+        }
         lv.invalidate()
-        showPanel(lv.selected)
     }
 
     private fun showPanel(e: JSONObject?) {
@@ -268,13 +395,11 @@ class OverlayService : Service() {
         pn.removeAllViews()
         if (e == null) { pn.visibility = View.GONE; return }
         pn.visibility = View.VISIBLE
+        pn.alpha = 0f; pn.animate().alpha(1f).setDuration(140).start()
         fun gap() = View(this).apply { layoutParams = LinearLayout.LayoutParams((8 * d).toInt(), 1) }
-        pn.addView(chip("Rebind") {
-            lv.awaiting = e
-            say(if (e.optString("t") == "btn") "Press the Vader button for this spot" else "Move the stick that should control this")
-        })
+        pn.addView(chip("Remap") { listen(lv, e) })
         pn.addView(gap())
-        pn.addView(chip("Delete") { lv.els.remove(e); lv.selected = null; lv.invalidate() })
+        pn.addView(chip("Delete") { lv.els.remove(e); lv.awaiting = null; lv.selected = null; lv.invalidate() })
         if (e.optString("t") == "cam") {
             pn.addView(gap())
             val lbl = TextView(this).apply { setTextColor(Color.WHITE); textSize = 13f; text = "Speed %.1f".format(e.optDouble("s", 1.0)) }
@@ -292,6 +417,8 @@ class OverlayService : Service() {
             }
             pn.addView(sb, LinearLayout.LayoutParams((180 * d).toInt(), -2))
         }
+        pn.addView(gap())
+        pn.addView(TextView(this).apply { text = "pinch to resize"; setTextColor(Theme.DIM); textSize = 11f })
     }
 
     private fun closeEditor(save: Boolean) {
