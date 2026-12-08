@@ -89,7 +89,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private val tick = object : Runnable {
         override fun run() {
             val now = SystemClock.uptimeMillis()
-            val live = engine.lastVideoMs != 0L && now - engine.lastVideoMs < 2000
+            val live = engine.isLive(now)
             if (live) {
                 idle.visibility = View.GONE
             } else {

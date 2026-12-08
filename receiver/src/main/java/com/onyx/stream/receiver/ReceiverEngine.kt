@@ -40,6 +40,11 @@ class ReceiverEngine(private val onVideoSize: (Int, Int) -> Unit) {
     @Volatile private var host: SocketAddress? = null
     @Volatile var lastVideoMs = 0L
     @Volatile private var lastAnyMs = 0L
+    /** Last time the phone answered at all (video, audio or ping reply). */
+    @Volatile var lastContactMs = 0L
+
+    /** Connected = phone still answering, even if the picture is still and no new frames come. */
+    fun isLive(now: Long) = lastVideoMs != 0L && now - lastContactMs < 4000
 
     // stats
     val bytes = AtomicLong()
@@ -140,21 +145,22 @@ class ReceiverEngine(private val onVideoSize: (Int, Int) -> Unit) {
         when (Proto.type(buf)) {
             Proto.T_VIDEO -> onVideo(buf, len, from, now)
             Proto.T_AUDIO -> {
-                lastAnyMs = now
+                lastAnyMs = now; lastContactMs = now
                 if (len > Proto.AUDIO_HDR) audio.write(buf, Proto.AUDIO_HDR, len - Proto.AUDIO_HDR)
             }
             Proto.T_PONG -> if (len >= 12) {
                 val t = ByteBuffer.wrap(buf, 0, len).getLong(4)
                 rttMs = (System.nanoTime() - t) / 1e6
+                lastAnyMs = now; lastContactMs = now
             }
-            Proto.T_BYE -> { lastVideoMs = 0; lastAnyMs = 0; frames.clear(); nextId = -1 }
+            Proto.T_BYE -> { lastVideoMs = 0; lastAnyMs = 0; lastContactMs = 0; frames.clear(); nextId = -1 }
         }
     }
 
     private fun onVideo(buf: ByteArray, len: Int, from: SocketAddress, now: Long) {
         if (len < Proto.VIDEO_HDR + 1) return
         host = from
-        lastVideoMs = now; lastAnyMs = now
+        lastVideoMs = now; lastAnyMs = now; lastContactMs = now
         bytes.addAndGet(len.toLong())
         val bb = ByteBuffer.wrap(buf, 0, len)
         val flags = buf[3].toInt() and 0xFF
@@ -277,6 +283,7 @@ class ReceiverEngine(private val onVideoSize: (Int, Int) -> Unit) {
                 giveUp(now)
             }
         } else if (lastVideoMs != 0L && now - lastVideoMs < 1000 && now - lastIdrReq > 500) {
+            // waiting for a keyframe while frames are arriving
             requestIdr(now)
         }
         if (frames.size > 64) frames.values.removeAll { now - it.first > 500 }
@@ -321,7 +328,7 @@ class ReceiverEngine(private val onVideoSize: (Int, Int) -> Unit) {
         val bcast = InetAddress.getByName("255.255.255.255")
         var n = 0
         while (running) {
-            if (n % 2 == 0) try { bs?.send(DatagramPacket(beacon, beacon.size, bcast, Proto.DISCOVERY_PORT)) } catch (_: Exception) {}
+            if (n % 4 == 0) try { bs?.send(DatagramPacket(beacon, beacon.size, bcast, Proto.DISCOVERY_PORT)) } catch (_: Exception) {}
             // Keep pinging while a phone is around, even if the picture is still (no new frames).
             if (host != null && SystemClock.uptimeMillis() - lastAnyMs < 60_000) {
                 val ping = ByteArray(12); Proto.header(ping, Proto.T_PING)
@@ -329,7 +336,7 @@ class ReceiverEngine(private val onVideoSize: (Int, Int) -> Unit) {
                 sendCtl(ping)
             }
             n++
-            try { Thread.sleep(500) } catch (_: InterruptedException) {}
+            try { Thread.sleep(250) } catch (_: InterruptedException) {}
         }
         bs?.close()
     }
