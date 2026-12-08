@@ -199,7 +199,10 @@ class OverlayService : Service() {
     /** A glowing orb in the dock. Drag it out onto the game to create that control. */
     @SuppressLint("ClickableViewAccessibility")
     private fun orb(label: String, sub: String, type: String, lv: LayoutView): View {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams((76 * d).toInt(), LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
         val ball = TextView(this).apply {
             text = label; gravity = Gravity.CENTER; textSize = 13f; setTextColor(Color.WHITE)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -219,9 +222,9 @@ class OverlayService : Service() {
         }
         box.addView(ball, LinearLayout.LayoutParams((50 * d).toInt(), (50 * d).toInt()))
         box.addView(TextView(this).apply {
-            text = sub; setTextColor(Color.WHITE); textSize = 10f; gravity = Gravity.CENTER
-            setPadding(0, (3 * d).toInt(), 0, 0)
-        })
+            text = sub; setTextColor(Color.WHITE); textSize = 11f; gravity = Gravity.CENTER
+            maxLines = 1; setPadding(0, (4 * d).toInt(), 0, 0)
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         var drag: JSONObject? = null
         box.setOnTouchListener { _, e ->
             when (e.actionMasked) {
@@ -286,11 +289,12 @@ class OverlayService : Service() {
             elevation = 10 * d
         }
         dock.addView(orb("A", "Button", "btn", lv))
-        dock.addView(View(this), LinearLayout.LayoutParams(1, (14 * d).toInt()))
+        dock.addView(View(this), LinearLayout.LayoutParams(1, (16 * d).toInt()))
         dock.addView(orb("◉", "Joystick", "stick", lv))
-        dock.addView(View(this), LinearLayout.LayoutParams(1, (14 * d).toInt()))
+        dock.addView(View(this), LinearLayout.LayoutParams(1, (16 * d).toInt()))
         dock.addView(orb("⌖", "Camera", "cam", lv))
-        root.addView(dock, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL).apply { leftMargin = (16 * d).toInt() })
+        root.addView(dock, FrameLayout.LayoutParams((96 * d).toInt(), FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.START or Gravity.CENTER_VERTICAL).apply { leftMargin = (16 * d).toInt() })
 
         // Actions (top right)
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -307,8 +311,9 @@ class OverlayService : Service() {
             setPadding((16 * d).toInt(), (8 * d).toInt(), (16 * d).toInt(), (8 * d).toInt())
             background = Theme.pill(this@OverlayService, Color.argb(210, 10, 10, 16), 16f)
         }
+        b.maxWidth = (560 * d).toInt()
         banner = b
-        root.addView(b, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = (16 * d).toInt() })
+        root.addView(b, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = (78 * d).toInt() })
         say("${appName(pkg)} · drag an orb onto the game, or just press a Vader button")
 
         val pn = LinearLayout(this).apply {
