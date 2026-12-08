@@ -17,10 +17,11 @@ object Termux {
 
     /** The one command the user pastes into Termux once. Ends by opening Claude Code to log in. */
     const val SETUP_COMMAND =
-        "pkg update -y && pkg install -y nodejs && npm install -g @anthropic-ai/claude-code && " +
-        "mkdir -p ~/.termux && (grep -q '^allow-external-apps' ~/.termux/termux.properties 2>/dev/null || " +
-        "echo 'allow-external-apps=true' >> ~/.termux/termux.properties) && termux-reload-settings && " +
-        "echo 'Setup done. Log in to Claude now:' && claude"
+        "yes | pkg upgrade -y && pkg install -y libc++ nodejs && node -v && " +
+        "npm install -g @anthropic-ai/claude-code && mkdir -p ~/.termux && touch ~/.termux/termux.properties && " +
+        "sed -i 's/^# *allow-external-apps.*/allow-external-apps = true/' ~/.termux/termux.properties && " +
+        "(grep -q '^allow-external-apps' ~/.termux/termux.properties || echo 'allow-external-apps = true' >> ~/.termux/termux.properties) && " +
+        "termux-reload-settings && echo 'Setup done. Log in to Claude now:' && claude"
 
     fun installed(ctx: Context): Boolean = try {
         ctx.packageManager.getPackageInfo(PKG, 0); true
