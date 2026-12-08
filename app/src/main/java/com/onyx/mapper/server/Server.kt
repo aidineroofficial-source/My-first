@@ -25,7 +25,8 @@ object Server {
         val token = args.getOrNull(0) ?: ""
         try { Looper.prepareMainLooper() } catch (_: Throwable) {}
         try { File(LOG).delete() } catch (_: Exception) {}
-        log("starting v$VERSION")
+        log("starting v$VERSION pid ${android.os.Process.myPid()}")
+        try { File("/data/local/tmp/onyx_mapper.pid").writeText(android.os.Process.myPid().toString()) } catch (_: Exception) {}
         try {
             val injector = Injector()
             val engine = Engine(Touch(injector))

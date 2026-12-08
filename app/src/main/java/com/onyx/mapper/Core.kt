@@ -109,22 +109,24 @@ object Store {
     fun setFlag(ctx: Context, key: String, v: Boolean) = prefs(ctx).edit().putBoolean(key, v).apply()
 
     /** The command run as the shell user (by Shizuku, or inside `adb shell`). Waits until the engine says it's listening. */
+    /** Run as the shell user (by Shizuku, or inside `adb shell`). Stops the old engine by its saved PID — never by name. */
     fun shellStartCommand(ctx: Context): String {
         val t = token(ctx)
-        return "pkill -f 'mapper[.]server[.]Server' 2>/dev/null; appops set com.onyx.mapper SYSTEM_ALERT_WINDOW allow; " +
-            "rm -f /data/local/tmp/onyx_mapper.log; " +
-            "CLASSPATH=\$(pm path com.onyx.mapper | head -1 | cut -d: -f2) nohup app_process / com.onyx.mapper.server.Server $t " +
-            ">/data/local/tmp/onyx_mapper.out 2>&1 & " +
-            "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 0.5; grep -q listening /data/local/tmp/onyx_mapper.log 2>/dev/null && break; done; " +
-            "cat /data/local/tmp/onyx_mapper.out; cat /data/local/tmp/onyx_mapper.log 2>/dev/null"
+        val d = "/data/local/tmp"
+        return "echo '[1] stopping old engine'; P=\$(cat $d/onyx_mapper.pid 2>/dev/null); [ -n \"\$P\" ] && grep -q onyx /proc/\$P/cmdline 2>/dev/null && kill \$P; " +
+            "appops set com.onyx.mapper SYSTEM_ALERT_WINDOW allow; rm -f $d/onyx_mapper.log $d/onyx_mapper.out; " +
+            "APK=\$(pm path com.onyx.mapper | head -1 | cut -d: -f2); echo \"[2] apk: \$APK\"; " +
+            "CLASSPATH=\$APK nohup app_process / com.onyx.mapper.server.Server $t >$d/onyx_mapper.out 2>&1 & " +
+            "echo \"[3] launched pid \$!\"; " +
+            "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do sleep 0.5; grep -q listening $d/onyx_mapper.log 2>/dev/null && break; done; " +
+            "echo '[4] engine output:'; cat $d/onyx_mapper.out 2>/dev/null; echo '[5] engine log:'; cat $d/onyx_mapper.log 2>/dev/null; " +
+            "echo '[6] running:'; ps -A -o PID,ARGS 2>/dev/null | grep app_proces[s]"
     }
 
     fun activationCommand(ctx: Context): String {
-        val t = token(ctx)
-        return "adb connect 127.0.0.1:5555 >/dev/null; adb -s 127.0.0.1:5555 shell " +
-            "\"pkill -f 'mapper[.]server[.]Server' 2>/dev/null; appops set com.onyx.mapper SYSTEM_ALERT_WINDOW allow; " +
-            "CLASSPATH=\\\$(pm path com.onyx.mapper | head -1 | cut -d: -f2) nohup app_process / com.onyx.mapper.server.Server $t " +
-            ">/data/local/tmp/onyx_mapper.out 2>&1 & sleep 2; cat /data/local/tmp/onyx_mapper.out; cat /data/local/tmp/onyx_mapper.log 2>/dev/null\""
+        // Same steps as Shizuku, sent through adb (single quotes keep Termux from touching the $ signs).
+        val cmd = shellStartCommand(ctx).replace("'", "'\\''")
+        return "adb connect 127.0.0.1:5555 >/dev/null; adb -s 127.0.0.1:5555 shell '$cmd'"
     }
 }
 
