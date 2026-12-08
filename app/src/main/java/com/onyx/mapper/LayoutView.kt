@@ -31,7 +31,7 @@ class LayoutView(ctx: Context, private val edit: Boolean) : View(ctx) {
     var selected: JSONObject? = null
         set(v) { field = v; onSelect(v); invalidate() }
     var awaiting: JSONObject? = null
-        set(v) { field = v; animate(); invalidate() }
+        set(v) { field = v; kick(); invalidate() }
     var onSelect: (JSONObject?) -> Unit = {}
     var onTapElement: (JSONObject) -> Unit = {}
 
@@ -73,11 +73,11 @@ class LayoutView(ctx: Context, private val edit: Boolean) : View(ctx) {
         if (e.optString("t") == "cam") camRect(e).let { it.right to it.bottom }
         else (cx(e) + rad(e) * 0.71f) to (cy(e) + rad(e) * 0.71f)
 
-    fun flash(e: JSONObject) { flashes[e] = SystemClock.uptimeMillis(); animate() }
+    fun flash(e: JSONObject) { flashes[e] = SystemClock.uptimeMillis(); kick() }
 
     fun haptic() { performHapticFeedback(HapticFeedbackConstants.CONFIRM) }
 
-    private fun animate() { postInvalidateOnAnimation() }
+    private fun kick() { postInvalidateOnAnimation() }
 
     // ---------------- external drag (from the dock) ----------------
 
