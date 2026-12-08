@@ -85,8 +85,8 @@ class MainActivity : Activity() {
             text = "Log in to Claude again"; isAllCaps = false; setTextColor(ink)
             background = GradientDrawable().apply { setStroke(dp(1), Color.parseColor("#4A2434")); cornerRadius = dp(28).toFloat() }
             setOnClickListener {
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("login", "claude"))
-                Toast.makeText(this@MainActivity, "Paste \"claude\" in Termux and log in, then come back.", Toast.LENGTH_LONG).show()
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("login", Termux.LOGIN_COMMAND))
+                Toast.makeText(this@MainActivity, "Paste the copied command in Termux and log in, then come back.", Toast.LENGTH_LONG).show()
                 packageManager.getLaunchIntentForPackage(Termux.PKG)?.let { startActivity(it) }
             }
         }, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(10) })

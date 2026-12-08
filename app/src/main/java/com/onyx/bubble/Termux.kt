@@ -17,11 +17,15 @@ object Termux {
 
     /** The one command the user pastes into Termux once. Ends by opening Claude Code to log in. */
     const val SETUP_COMMAND =
-        "yes | pkg upgrade -y && pkg install -y libc++ nodejs && node -v && " +
-        "npm install -g @anthropic-ai/claude-code && mkdir -p ~/.termux && touch ~/.termux/termux.properties && " +
+        "yes | pkg upgrade -y && pkg install -y nodejs proot-distro && " +
+        "(proot-distro list 2>/dev/null | grep -q 'ubuntu.*installed' || proot-distro install ubuntu || true) && " +
+        "proot-distro login ubuntu -- bash -c 'apt-get update && apt-get install -y curl ca-certificates && curl -fsSL https://claude.ai/install.sh | bash' && " +
+        "mkdir -p ~/.termux && touch ~/.termux/termux.properties && " +
         "sed -i 's/^# *allow-external-apps.*/allow-external-apps = true/' ~/.termux/termux.properties && " +
         "(grep -q '^allow-external-apps' ~/.termux/termux.properties || echo 'allow-external-apps = true' >> ~/.termux/termux.properties) && " +
-        "termux-reload-settings && echo 'Setup done. Log in to Claude now:' && claude"
+        "termux-reload-settings && echo 'Setup done. Log in to Claude now:' && proot-distro login ubuntu -- /root/.local/bin/claude"
+
+    const val LOGIN_COMMAND = "proot-distro login ubuntu -- /root/.local/bin/claude"
 
     fun installed(ctx: Context): Boolean = try {
         ctx.packageManager.getPackageInfo(PKG, 0); true

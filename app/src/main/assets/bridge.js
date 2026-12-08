@@ -11,6 +11,17 @@ const DIR = path.join(HOME, 'onyx-bubble');
 const SHOTS = path.join(DIR, 'shots');
 fs.mkdirSync(SHOTS, { recursive: true });
 
+// Claude Code has no Android build, so it runs inside a small Ubuntu (proot-distro) in Termux.
+// Our folder is shared into Ubuntu as /onyx so Claude can read the screenshots.
+const UBUNTU = path.join(process.env.PREFIX || '/data/data/com.termux/files/usr', 'var/lib/proot-distro/installed-rootfs/ubuntu');
+const useUbuntu = () => fs.existsSync(UBUNTU);
+function claudeCmd(args) {
+  if (!useUbuntu()) return { cmd: 'claude', args, cwd: DIR };
+  return { cmd: 'proot-distro', cwd: DIR, args: ['login', 'ubuntu', '--bind', DIR + ':/onyx', '--work-dir', '/onyx', '--',
+    '/root/.local/bin/claude', ...args] };
+}
+const inside = p => useUbuntu() ? p.replace(DIR, '/onyx') : p;
+
 const SYSTEM = [
   'You are a helper inside a floating bubble on the user\'s Android phone.',
   'The user is looking at their screen right now. A screenshot of it is attached as an image file; read it first with the Read tool.',
@@ -50,10 +61,11 @@ function ask({ question, image, session }) {
       shot = path.join(SHOTS, 'screen-' + Date.now() + '.jpg');
       fs.writeFileSync(shot, Buffer.from(image, 'base64'));
     }
-    const prompt = (shot ? `Screenshot of my screen: ${shot}\n\n` : '') + `My question: ${question}`;
+    const prompt = (shot ? `Screenshot of my screen: ${inside(shot)}\n\n` : '') + `My question: ${question}`;
     const args = ['-p', prompt, '--output-format', 'json', '--append-system-prompt', SYSTEM, '--allowedTools', 'Read'];
     if (session) args.push('--resume', session);
-    const child = spawn('claude', args, { cwd: DIR, env: process.env });
+    const c = claudeCmd(args);
+    const child = spawn(c.cmd, c.args, { cwd: c.cwd, env: process.env });
     let out = '', err = '';
     const timer = setTimeout(() => child.kill('SIGKILL'), 120000);
     child.stdout.on('data', d => out += d);
@@ -75,7 +87,8 @@ function ask({ question, image, session }) {
 
 function status() {
   return new Promise(ok => {
-    execFile('claude', ['--version'], { timeout: 20000 }, (e, out) => {
+    const c = claudeCmd(['--version']);
+    execFile(c.cmd, c.args, { timeout: 30000, cwd: c.cwd }, (e, out) => {
       if (e) return ok({ ok: false, installed: false });
       ok({ ok: true, installed: true, version: String(out).trim() });
     });
