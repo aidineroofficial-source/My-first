@@ -90,6 +90,9 @@ public final class AiEngine {
     File model(String name) throws IOException {
         File dir = new File(ctx.getFilesDir(), "models");
         if (!dir.exists() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
+        // Developer hook: a file named override_<model> (pushed with adb) is used instead.
+        File ov = new File(dir, "override_" + name);
+        if (ov.exists()) { Log.w(TAG, "using override model " + ov); return ov; }
         File f = new File(dir, name);
         long want;
         try (AssetFileDescriptor fd = ctx.getAssets().openFd("www/models/" + name)) { want = fd.getLength(); }
