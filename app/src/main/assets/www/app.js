@@ -454,7 +454,8 @@ window.__onyx = { S, tracker, loop, vscene, loadVideoFile, playNative, NATIVE, r
 
 resize();
 syncUI();
-setScene(S.scene === 'video' ? 'room' : S.scene);
+// Always open on the 3D room: reopening the last photo would reload the big fill model at every launch.
+setScene('room');
 if (NATIVE) {
   renderVideoList();
   try { const st = JSON.parse(OnyxNative.videoStatus()); if (st) showJob(st); } catch {}

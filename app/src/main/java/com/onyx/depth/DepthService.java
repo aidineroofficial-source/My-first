@@ -191,9 +191,10 @@ public class DepthService extends Service {
             // Engine: GPU first (not limited by Android's background CPU rules), CPU as fallback.
             // A resumed job keeps the engine it started with, so saved frames stay compatible.
             String engine = job.optString("engine", "");
-            GpuDepth gpuEng = null;
+            GpuRunner gpuEng = null;
             if (!"cpu".equals(engine) && !prefs(this).getBoolean("noGpu", false)) {
-                try { gpuEng = GpuDepth.open(this, ai.model(GpuDepth.MODEL)); }
+                notifyProgress("Preparing GPU…", 0);
+                try { gpuEng = GpuRunner.start(this, ai.model(GpuDepth.MODEL), 180_000); }
                 catch (Throwable t) {
                     Log.w(TAG, "GPU unavailable, using CPU", t);
                     if ("gpu".equals(engine)) raw.delete();   // frames from a GPU run can't be mixed with CPU ones
@@ -202,7 +203,7 @@ public class DepthService extends Service {
             engine = gpuEng != null ? "gpu" : "cpu";
             job.put("engine", engine);
             prefs(this).edit().putString("job", job.toString()).commit();
-            final GpuDepth gpu = gpuEng;
+            final GpuRunner gpu = gpuEng;
             final int mw, mh, ow, oh;
             if (gpu != null) { mw = mh = ow = oh = GpuDepth.S; }
             else {

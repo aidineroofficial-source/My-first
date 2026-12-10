@@ -31,21 +31,12 @@ final class GpuDepth implements AutoCloseable {
     final boolean fp16;
 
     /**
-     * Tries fast 16-bit GPU maths first, then full 32-bit. Remembers what worked on this phone, and
-     * caches the compiled GPU programs so only the very first run pays the ~40 s setup.
+     * Full 32-bit GPU maths (verified correct on Pixel 6 Pro; 16-bit overflowed in testing).
+     * Compiled GPU programs are cached, so only the first run pays the setup cost.
      */
     static GpuDepth open(android.content.Context c, File model) throws Exception {
-        android.content.SharedPreferences sp = c.getSharedPreferences("ai", android.content.Context.MODE_PRIVATE);
-        String key = "gpuPrec_" + model.length();
-        String known = sp.getString(key, "");
         File cache = new File(c.getCacheDir(), "gpu-kernels"); cache.mkdirs();
-        if (!"fp32".equals(known)) {
-            try { GpuDepth g = new GpuDepth(model, true, cache); sp.edit().putString(key, "fp16").apply(); return g; }
-            catch (Exception e16) { Log.w(TAG, "GPU fp16 unusable (" + e16.getMessage() + "), using fp32"); }
-        }
-        GpuDepth g = new GpuDepth(model, false, cache);
-        sp.edit().putString(key, "fp32").apply();
-        return g;
+        return new GpuDepth(model, false, cache);
     }
 
     GpuDepth(File model, boolean fp16, File cacheDir) throws Exception {

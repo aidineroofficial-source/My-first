@@ -215,7 +215,8 @@ public class MainActivity extends Activity {
             JSONObject o = new JSONObject();
             try {
                 long t0 = System.currentTimeMillis();
-                try (GpuDepth g = new GpuDepth(AiEngine.get(MainActivity.this).model(GpuDepth.MODEL), fp16, new File(getCacheDir(), "gpu-kernels"))) {
+                File kc = new File(getCacheDir(), "gpu-kernels"); kc.mkdirs();
+                try (GpuDepth g = new GpuDepth(AiEngine.get(MainActivity.this).model(GpuDepth.MODEL), fp16, kc)) {
                     o.put("precision", fp16 ? "fp16" : "fp32");
                     o.put("initMs", System.currentTimeMillis() - t0);
                     float[] in = new float[3 * GpuDepth.S * GpuDepth.S];
