@@ -211,11 +211,12 @@ public class MainActivity extends Activity {
             return o.toString();
         }
         /** Benchmark the GPU depth engine: JSON {initMs, medianMs} or {error}. */
-        @JavascriptInterface public String aiBenchGpu(int runs) {
+        @JavascriptInterface public String aiBenchGpu(int runs, boolean fp16) {
             JSONObject o = new JSONObject();
             try {
                 long t0 = System.currentTimeMillis();
-                try (GpuDepth g = new GpuDepth(AiEngine.get(MainActivity.this).model(GpuDepth.MODEL))) {
+                try (GpuDepth g = new GpuDepth(AiEngine.get(MainActivity.this).model(GpuDepth.MODEL), fp16)) {
+                    o.put("precision", fp16 ? "fp16" : "fp32");
                     o.put("initMs", System.currentTimeMillis() - t0);
                     float[] in = new float[3 * GpuDepth.S * GpuDepth.S];
                     long[] t = new long[runs];

@@ -28,9 +28,19 @@ final class GpuDepth implements AutoCloseable {
     private final Interpreter it;
     private final ByteBuffer in, out;
 
-    GpuDepth(File model) throws Exception {
+    final boolean fp16;
+
+    /** Tries fast 16-bit GPU maths first, then full 32-bit if 16-bit can't hold the model's values. */
+    static GpuDepth open(File model) throws Exception {
+        try { return new GpuDepth(model, true); }
+        catch (Exception e16) { Log.w(TAG, "GPU fp16 unusable (" + e16.getMessage() + "), trying fp32"); }
+        return new GpuDepth(model, false);
+    }
+
+    GpuDepth(File model, boolean fp16) throws Exception {
+        this.fp16 = fp16;
         GpuDelegate.Options go = new GpuDelegate.Options();
-        go.setPrecisionLossAllowed(true);
+        go.setPrecisionLossAllowed(fp16);
         go.setInferencePreference(GpuDelegate.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED);
         gpu = new GpuDelegate(go);
         Interpreter.Options o = new Interpreter.Options();
@@ -48,9 +58,10 @@ final class GpuDepth implements AutoCloseable {
         for (int i = 0; i < probe.length; i++) probe[i] = (float) Math.sin(i * 0.013) * 1.5f;
         float[] d = run(probe);
         float mn = Float.MAX_VALUE, mx = -Float.MAX_VALUE;
-        for (float v : d) { if (Float.isNaN(v) || Float.isInfinite(v)) throw new Exception("GPU produced invalid values"); mn = Math.min(mn, v); mx = Math.max(mx, v); }
-        if (!(mx - mn > 1e-4f)) throw new Exception("GPU produced a flat result");
-        Log.i(TAG, "GPU depth ready in " + (System.currentTimeMillis() - t0) + " ms");
+        boolean bad = false;
+        for (float v : d) { if (Float.isNaN(v) || Float.isInfinite(v)) { bad = true; break; } mn = Math.min(mn, v); mx = Math.max(mx, v); }
+        if (bad || !(mx - mn > 1e-4f)) { close(); throw new Exception(bad ? "invalid values" : "flat result"); }
+        Log.i(TAG, "GPU depth ready (" + (fp16 ? "fp16" : "fp32") + ") in " + (System.currentTimeMillis() - t0) + " ms");
     }
 
     /** Normalised CHW (3×S×S) in → depth S×S out (near = bigger). */

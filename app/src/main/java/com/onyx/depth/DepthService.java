@@ -193,7 +193,7 @@ public class DepthService extends Service {
             String engine = job.optString("engine", "");
             GpuDepth gpuEng = null;
             if (!"cpu".equals(engine) && !prefs(this).getBoolean("noGpu", false)) {
-                try { gpuEng = new GpuDepth(ai.model(GpuDepth.MODEL)); }
+                try { gpuEng = GpuDepth.open(ai.model(GpuDepth.MODEL)); }
                 catch (Throwable t) {
                     Log.w(TAG, "GPU unavailable, using CPU", t);
                     if ("gpu".equals(engine)) raw.delete();   // frames from a GPU run can't be mixed with CPU ones
