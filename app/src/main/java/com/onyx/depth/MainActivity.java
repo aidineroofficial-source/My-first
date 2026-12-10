@@ -312,14 +312,17 @@ public class MainActivity extends Activity {
             } catch (NumberFormatException ignored) { }
         }
         if (start > end) start = end;
-        final long count = end - start + 1;
-        InputStream in = opener.open(start);
+        // WebView applies the Range itself by skipping into the stream we return, so hand it the
+        // stream from byte 0 (skips are cheap file seeks) and only cap where it must stop.
+        final long limit = end + 1;
+        InputStream in = opener.open(0);
         InputStream limited = new FilterInputStream(in) {
-            long left = count;
+            long left = limit;
             @Override public int read() throws IOException { if (left <= 0) return -1; int b = super.read(); if (b >= 0) left--; return b; }
             @Override public int read(byte[] b, int off, int len) throws IOException {
                 if (left <= 0) return -1; int r = super.read(b, off, (int) Math.min(len, left)); if (r > 0) left -= r; return r;
             }
+            @Override public long skip(long n) throws IOException { long k = super.skip(Math.min(n, left)); if (k > 0) left -= k; return k; }
         };
         // (No Content-Length: WebView adds its own, and a duplicate breaks the video player.)
         if (partial) h.put("Content-Range", "bytes " + start + "-" + end + "/" + length);
