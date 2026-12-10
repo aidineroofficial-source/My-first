@@ -30,17 +30,29 @@ final class GpuDepth implements AutoCloseable {
 
     final boolean fp16;
 
-    /** Tries fast 16-bit GPU maths first, then full 32-bit if 16-bit can't hold the model's values. */
-    static GpuDepth open(File model) throws Exception {
-        try { return new GpuDepth(model, true); }
-        catch (Exception e16) { Log.w(TAG, "GPU fp16 unusable (" + e16.getMessage() + "), trying fp32"); }
-        return new GpuDepth(model, false);
+    /**
+     * Tries fast 16-bit GPU maths first, then full 32-bit. Remembers what worked on this phone, and
+     * caches the compiled GPU programs so only the very first run pays the ~40 s setup.
+     */
+    static GpuDepth open(android.content.Context c, File model) throws Exception {
+        android.content.SharedPreferences sp = c.getSharedPreferences("ai", android.content.Context.MODE_PRIVATE);
+        String key = "gpuPrec_" + model.length();
+        String known = sp.getString(key, "");
+        File cache = new File(c.getCacheDir(), "gpu-kernels"); cache.mkdirs();
+        if (!"fp32".equals(known)) {
+            try { GpuDepth g = new GpuDepth(model, true, cache); sp.edit().putString(key, "fp16").apply(); return g; }
+            catch (Exception e16) { Log.w(TAG, "GPU fp16 unusable (" + e16.getMessage() + "), using fp32"); }
+        }
+        GpuDepth g = new GpuDepth(model, false, cache);
+        sp.edit().putString(key, "fp32").apply();
+        return g;
     }
 
-    GpuDepth(File model, boolean fp16) throws Exception {
+    GpuDepth(File model, boolean fp16, File cacheDir) throws Exception {
         this.fp16 = fp16;
         GpuDelegate.Options go = new GpuDelegate.Options();
         go.setPrecisionLossAllowed(fp16);
+        if (cacheDir != null) go.setSerializationParams(cacheDir.getAbsolutePath(), "da2_" + model.length() + (fp16 ? "_h" : "_f"));
         go.setInferencePreference(GpuDelegate.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED);
         gpu = new GpuDelegate(go);
         Interpreter.Options o = new Interpreter.Options();
