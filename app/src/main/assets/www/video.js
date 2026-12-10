@@ -116,3 +116,25 @@ async function cachePut(key, r) {
   for (const k of keys.slice(0, Math.max(0, keys.length - 4))) store.delete(k);
   store.put({ w: r.w, h: r.h, fps: r.fps, n: r.n, duration: r.duration, buf: buf.buffer, t: Date.now() }, key);
 }
+
+// ---------- Native background conversion (Android app) ------------------------------------------
+
+// Parse an .odv file made by the native converter: 32-byte header + half-float keyframes.
+export function parseODV(buf) {
+  const dv = new DataView(buf);
+  if (dv.getUint8(0) !== 79 || dv.getUint8(3) !== 49) throw new Error('bad 3D video file');
+  const w = dv.getInt32(4, true), h = dv.getInt32(8, true), n = dv.getInt32(12, true);
+  const fps = dv.getFloat32(16, true), duration = dv.getFloat32(20, true);
+  const frames = []; for (let i = 0; i < n; i++) frames.push(new Uint16Array(buf, 32 + i * w * h * 2, w * h));
+  return { frames, w, h, n, fps, duration };
+}
+
+export async function openNativeVideo(id) {
+  const depthP = fetch('./media/depth/' + id).then((r) => { if (!r.ok) throw new Error('3D data missing'); return r.arrayBuffer(); });
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.preload = 'auto'; v.loop = true;
+  v.src = './media/video/' + id;
+  await new Promise((res, rej) => { v.onloadedmetadata = res; v.onerror = () => rej(new Error('Could not open the original video (moved or deleted?)')); });
+  if (v.readyState < 2) await new Promise((r) => { v.onloadeddata = r; setTimeout(r, 3000); });
+  return { video: v, depth: parseODV(await depthP) };
+}

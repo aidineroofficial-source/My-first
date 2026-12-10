@@ -3,6 +3,26 @@
 
 import { ai } from './ai.js';
 
+// ---- Native AI (Android app): multi-core ONNX Runtime through the OnyxNative bridge ----
+export const NATIVE = (() => { try { return !!(window.OnyxNative && window.OnyxNative.hasNativeAI()); } catch { return false; } })();
+const waiters = new Map(); let nseq = 0;
+window.__nativeAI = (id, info) => { const w = waiters.get(id); if (w) { waiters.delete(id); w(info); } };
+function callNative(start) {
+  const id = 'j' + (++nseq) + '_' + Date.now().toString(36);
+  return new Promise((res) => { waiters.set(id, (info) => res({ id, info })); start(id); });
+}
+function b64(bytes) {
+  let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+async function takeResult(id) {
+  const buf = await (await fetch('./ai/' + id + '.bin')).arrayBuffer();
+  try { window.OnyxNative.aiFree(id); } catch {}
+  return buf;
+}
+function rgbBytes(px, n) { const o = new Uint8Array(n * 3); for (let i = 0; i < n; i++) { o[i * 3] = px[i * 4]; o[i * 3 + 1] = px[i * 4 + 1]; o[i * 3 + 2] = px[i * 4 + 2]; } return o; }
+export function cancelFill() { if (NATIVE) { try { window.OnyxNative.aiCancelFill(); } catch {} } }
+
 const DEPTH_URL = './models/depth_anything_v2_small_q8.onnx';
 const LAMA_URL = './models/lama_inpaint.onnx';
 const LSIZE = 512;
@@ -17,6 +37,16 @@ export function depthSize(w, h, long) {
 export class DepthEstimator {
   // Runs in the background worker. Returns { data: Float32Array (near = bigger), w, h }.
   async estimate(source, onStatus = () => {}, long = 518) {
+    if (NATIVE) {
+      onStatus('Measuring depth…');
+      const sw = source.videoWidth || source.width, sh = source.videoHeight || source.height;
+      const [w, h] = depthSize(sw, sh, long);
+      const px = pixels(source, w, h);
+      const { id, info } = await callNative((id) => window.OnyxNative.aiDepth(id, b64(rgbBytes(px, w * h)), w, h));
+      if (!info.ok) throw new Error(info.error || 'depth failed');
+      this.lastMs = info.ms;
+      return { data: new Float32Array(await takeResult(id)), w: info.w, h: info.h };
+    }
     onStatus('Loading depth AI…');
     const info = await ai.load('depth', DEPTH_URL);
     onStatus('Measuring depth…');
@@ -31,9 +61,32 @@ export class DepthEstimator {
   }
 }
 
+function maskTo512(mask, mw, mh) {
+  const m = new Uint8Array(LSIZE * LSIZE);
+  for (let y = 0; y < LSIZE; y++) {
+    const sy = Math.min(mh - 1, Math.floor((y + 0.5) * mh / LSIZE));
+    for (let x = 0; x < LSIZE; x++) m[y * LSIZE + x] = mask[sy * mw + Math.min(mw - 1, Math.floor((x + 0.5) * mw / LSIZE))] ? 1 : 0;
+  }
+  return m;
+}
+
 export class Inpainter {
+  async fillNative(source, mask, mw, mh) {
+    const n = LSIZE * LSIZE, px = pixels(source, LSIZE, LSIZE);
+    const { id, info } = await callNative((id) => window.OnyxNative.aiFill(id, b64(rgbBytes(px, n)), b64(maskTo512(mask, mw, mh))));
+    if (!info.ok) throw new Error(info.cancelled ? 'cancelled' : (info.error || 'fill failed'));
+    this.lastMs = info.ms;
+    const rgb = new Uint8Array(await takeResult(id));
+    const c = document.createElement('canvas'); c.width = LSIZE; c.height = LSIZE;
+    const g = c.getContext('2d'), im = g.createImageData(LSIZE, LSIZE);
+    for (let i = 0; i < n; i++) { im.data[i * 4] = rgb[i * 3]; im.data[i * 4 + 1] = rgb[i * 3 + 1]; im.data[i * 4 + 2] = rgb[i * 3 + 2]; im.data[i * 4 + 3] = 255; }
+    g.putImageData(im, 0, 0);
+    return c;
+  }
+
   // source: canvas; mask: Uint8Array (1 = fill) at mw×mh. Returns a 512×512 canvas with the holes filled.
   async fill(source, mask, mw, mh) {
+    if (NATIVE) return this.fillNative(source, mask, mw, mh);
     const info = await ai.load('lama', LAMA_URL);
     const px = pixels(source, LSIZE, LSIZE), n = LSIZE * LSIZE;
     const img = new Float32Array(3 * n), m = new Float32Array(n);

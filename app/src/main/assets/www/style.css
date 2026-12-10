@@ -69,3 +69,15 @@ summary { color:var(--dim); font-size:13px; }
 .loopBtns { display:flex; flex-wrap:wrap; gap:8px; }
 .loopBtns button { flex:1 1 30%; border:1px solid var(--line); background:rgba(255,255,255,.05); color:var(--text); padding:9px 6px; border-radius:12px; font-size:13px; }
 .loopBtns button:disabled { opacity:.35; }
+
+#jobBar { position:fixed; left:12px; right:12px; top:calc(env(safe-area-inset-top) + 34px); z-index:6; display:grid; grid-template-columns:1fr auto;
+  align-items:center; gap:4px 10px; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:8px 8px 8px 12px; backdrop-filter:blur(12px); }
+#jobBar.hidden { display:none; }
+#jobBar .jbText { font-size:12px; color:var(--text); }
+#jobBar .jbTrack { grid-column:1; height:4px; border-radius:2px; background:rgba(255,255,255,.1); overflow:hidden; }
+#jobBar .jbTrack i { display:block; height:100%; width:0; background:linear-gradient(90deg,var(--accent2),var(--accent)); transition:width .4s; }
+#jobBar button { grid-row:1 / span 2; grid-column:2; border:0; background:rgba(255,255,255,.08); color:var(--text); width:32px; height:32px; border-radius:50%; }
+#videoList { display:flex; flex-direction:column; gap:6px; margin-top:8px; }
+.vrow { display:flex; gap:6px; }
+.vopen { flex:1; text-align:left; border:1px solid var(--line); background:rgba(255,255,255,.05); color:var(--text); padding:9px 12px; border-radius:10px; font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.vdel { border:1px solid var(--line); background:transparent; color:var(--dim); width:38px; border-radius:10px; }

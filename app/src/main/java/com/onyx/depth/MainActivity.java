@@ -26,8 +26,24 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import android.content.ContentResolver;
+import android.content.res.AssetFileDescriptor;
+import android.database.Cursor;
+import android.provider.OpenableColumns;
+import android.util.Base64;
+
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -41,6 +57,12 @@ public class MainActivity extends Activity {
     private static final String HOME = "https://" + HOST + "/index.html";
     private static final int REQ_CAMERA = 11;
     private static final int REQ_PICK = 12;
+    private static final int REQ_VIDEO = 13;
+    private static final int REQ_NOTIF = 14;
+
+    private static WeakReference<MainActivity> current = new WeakReference<>(null);
+    private String pendingQuality = "balanced";
+    private String launchVideo;
 
     private WebView web;
     private PermissionRequest pendingPermission;
@@ -75,7 +97,42 @@ public class MainActivity extends Activity {
         web.addJavascriptInterface(new Bridge(), "OnyxNative");
         web.setWebViewClient(new AssetServer());
         web.setWebChromeClient(new Chrome());
+        current = new WeakReference<>(this);
+        launchVideo = getIntent() != null ? getIntent().getStringExtra("openVideo") : null;
+        clearAiDir();
         web.loadUrl(HOME);
+        // A conversion was interrupted (phone restarted, app killed): pick it up again.
+        if (DepthService.prefs(this).getString("job", null) != null && DepthService.status == null) {
+            try { startForegroundService(new Intent(this, DepthService.class).setAction(DepthService.ACTION_START)); } catch (Exception e) { Log.w(TAG, "resume", e); }
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        String id = intent.getStringExtra("openVideo");
+        if (id != null) js("window.onyxNative && window.onyxNative(" + quote("{\"type\":\"open\",\"id\":" + JSONObject.quote(id) + "}") + ")");
+    }
+
+    /** Send an event to the page (from any thread). */
+    static void sendEvent(JSONObject ev) {
+        MainActivity a = current.get();
+        if (a != null) a.js("window.onyxNative && window.onyxNative(" + quote(ev.toString()) + ")");
+    }
+
+    void js(String code) {
+        runOnUiThread(() -> { if (web != null) web.evaluateJavascript(code, null); });
+    }
+
+    private static String quote(String s) { return JSONObject.quote(s); }
+
+    private File aiDir() { File d = new File(getCacheDir(), "ai"); d.mkdirs(); return d; }
+    private void clearAiDir() { File[] fs = aiDir().listFiles(); if (fs != null) for (File f : fs) f.delete(); }
+
+    private static void writeBytes(File f, byte[] b) throws IOException {
+        File tmp = new File(f.getPath() + ".tmp");
+        try (FileOutputStream o = new FileOutputStream(tmp)) { o.write(b); }
+        if (!tmp.renameTo(f)) throw new IOException("rename");
     }
 
     /** Ask for the display's fastest mode (120 Hz on Pixel 6 Pro): smoother motion = stronger 3D illusion. */
@@ -136,6 +193,73 @@ public class MainActivity extends Activity {
     // ---- Physical screen size, so the 3D window matches the real glass --------------------------
 
     private class Bridge {
+        @JavascriptInterface public boolean hasNativeAI() { return true; }
+        @JavascriptInterface public int aiThreads() { return AiEngine.threads(); }
+
+        /** Depth for an RGB image (base64, w×h×3). Result → /ai/ID.bin (float32), then __nativeAI(id, info). */
+        @JavascriptInterface
+        public void aiDepth(String id, String b64, int w, int h) {
+            final byte[] rgb = Base64.decode(b64, Base64.DEFAULT);
+            AiEngine ai = AiEngine.get(MainActivity.this);
+            ai.depthExec.submit(() -> {
+                long t0 = System.currentTimeMillis();
+                try {
+                    int[] d = new int[2];
+                    float[] o = ai.depth(AiEngine.rgbToChw(rgb, w, h), w, h, d, null);
+                    ByteBuffer bb = ByteBuffer.allocate(o.length * 4).order(ByteOrder.LITTLE_ENDIAN);
+                    bb.asFloatBuffer().put(o);
+                    writeBytes(new File(aiDir(), id + ".bin"), bb.array());
+                    aiReply(id, new JSONObject().put("ok", true).put("w", d[0]).put("h", d[1]).put("ms", System.currentTimeMillis() - t0));
+                } catch (Throwable e) { aiFail(id, e); }
+            });
+        }
+
+        /** LaMa fill: 512×512 RGB + mask (base64). Result → /ai/ID.bin (RGB bytes). Cancelled by aiCancelFill. */
+        @JavascriptInterface
+        public void aiFill(String id, String rgbB64, String maskB64) {
+            final byte[] rgb = Base64.decode(rgbB64, Base64.DEFAULT), mask = Base64.decode(maskB64, Base64.DEFAULT);
+            AiEngine ai = AiEngine.get(MainActivity.this);
+            final int gen = ai.fillGeneration();
+            ai.fillExec.submit(() -> {
+                long t0 = System.currentTimeMillis();
+                try {
+                    byte[] out = ai.fill(rgb, mask, gen);
+                    if (out == null) { aiReply(id, new JSONObject().put("ok", false).put("cancelled", true)); return; }
+                    writeBytes(new File(aiDir(), id + ".bin"), out);
+                    aiReply(id, new JSONObject().put("ok", true).put("ms", System.currentTimeMillis() - t0));
+                } catch (Throwable e) { aiFail(id, e); }
+                finally { ai.releaseFill(); }
+            });
+        }
+
+        @JavascriptInterface public void aiCancelFill() { AiEngine.get(MainActivity.this).cancelFill(); }
+        @JavascriptInterface public void aiFree(String id) { new File(aiDir(), id + ".bin").delete(); }
+
+        /** Open the system video picker; conversion then runs in the background service. */
+        @JavascriptInterface
+        public void pickVideo(String quality) {
+            pendingQuality = quality == null ? "balanced" : quality;
+            runOnUiThread(() -> {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("video/*");
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                try { startActivityForResult(i, REQ_VIDEO); } catch (Exception e) { Log.w(TAG, "picker", e); }
+            });
+        }
+
+        @JavascriptInterface public void cancelVideo() {
+            DepthService.requestCancel(MainActivity.this);
+            startService(new Intent(MainActivity.this, DepthService.class).setAction(DepthService.ACTION_CANCEL));
+        }
+        @JavascriptInterface public String videoStatus() { JSONObject s = DepthService.status; return s == null ? "null" : s.toString(); }
+        @JavascriptInterface public String listVideos() { return DepthService.list(MainActivity.this).toString(); }
+        @JavascriptInterface public String videoMeta(String id) { JSONObject m = DepthService.meta(MainActivity.this, id); return m == null ? "null" : m.toString(); }
+        @JavascriptInterface public String takeLaunchVideo() { String v = launchVideo; launchVideo = null; return v; }
+        @JavascriptInterface public void deleteVideo(String id) {
+            for (String ext : new String[]{".odv", ".json", ".raw"}) new File(DepthService.dir(MainActivity.this), id + ext).delete();
+        }
+
         @JavascriptInterface
         public String screenInfo() {
             DisplayMetrics m = new DisplayMetrics();
@@ -155,12 +279,93 @@ public class MainActivity extends Activity {
         MIME.put("svg", "image/svg+xml"); MIME.put("mp4", "video/mp4"); MIME.put("onnx", "application/octet-stream"); MIME.put("task", "application/octet-stream");
     }
 
+    private void aiReply(String id, JSONObject info) {
+        js("window.__nativeAI && window.__nativeAI(" + quote(id) + "," + info.toString() + ")");
+    }
+    private void aiFail(String id, Throwable e) {
+        Log.e(TAG, "AI job failed", e);
+        try { aiReply(id, new JSONObject().put("ok", false).put("error", String.valueOf(e.getMessage()))); } catch (Exception ignored) { }
+    }
+
+    /** Stream a file or content URI with HTTP Range support (needed for video seeking). */
+    private WebResourceResponse ranged(WebResourceRequest req, String mime, InputStreamOpener opener, long length) throws IOException {
+        Map<String, String> h = new HashMap<>();
+        h.put("Accept-Ranges", "bytes");
+        h.put("Cross-Origin-Resource-Policy", "same-origin");
+        h.put("Cache-Control", "no-store");
+        long start = 0, end = length - 1;
+        String range = req.getRequestHeaders() != null ? req.getRequestHeaders().get("Range") : null;
+        if (range == null && req.getRequestHeaders() != null) range = req.getRequestHeaders().get("range");
+        boolean partial = false;
+        if (range != null && range.startsWith("bytes=")) {
+            String[] p = range.substring(6).split("-", 2);
+            try {
+                if (!p[0].isEmpty()) start = Long.parseLong(p[0].trim());
+                if (p.length > 1 && !p[1].trim().isEmpty()) end = Math.min(end, Long.parseLong(p[1].trim()));
+                else if (p[0].isEmpty() && p.length > 1) { start = Math.max(0, length - Long.parseLong(p[1].trim())); }
+                partial = true;
+            } catch (NumberFormatException ignored) { }
+        }
+        if (start > end) start = end;
+        final long count = end - start + 1;
+        InputStream in = opener.open(start);
+        InputStream limited = new FilterInputStream(in) {
+            long left = count;
+            @Override public int read() throws IOException { if (left <= 0) return -1; int b = super.read(); if (b >= 0) left--; return b; }
+            @Override public int read(byte[] b, int off, int len) throws IOException {
+                if (left <= 0) return -1; int r = super.read(b, off, (int) Math.min(len, left)); if (r > 0) left -= r; return r;
+            }
+        };
+        h.put("Content-Length", String.valueOf(count));
+        if (partial) h.put("Content-Range", "bytes " + start + "-" + end + "/" + length);
+        return new WebResourceResponse(mime, null, partial ? 206 : 200, partial ? "Partial Content" : "OK", h, limited);
+    }
+
+    private interface InputStreamOpener { InputStream open(long start) throws IOException; }
+
+    private WebResourceResponse serveMedia(WebResourceRequest req, String path) {
+        try {
+            if (path.startsWith("/ai/")) {
+                File f = new File(aiDir(), path.substring(4));
+                if (!f.getCanonicalPath().startsWith(aiDir().getCanonicalPath()) || !f.exists()) return null;
+                return ranged(req, "application/octet-stream", s -> { FileInputStream fi = new FileInputStream(f); fi.getChannel().position(s); return fi; }, f.length());
+            }
+            if (path.startsWith("/media/depth/")) {
+                String id = path.substring(13).replaceAll("[^A-Za-z0-9_-]", "");
+                File f = new File(DepthService.dir(this), id + ".odv");
+                if (!f.exists()) return null;
+                return ranged(req, "application/octet-stream", s -> { FileInputStream fi = new FileInputStream(f); fi.getChannel().position(s); return fi; }, f.length());
+            }
+            if (path.startsWith("/media/video/")) {
+                String id = path.substring(13).replaceAll("[^A-Za-z0-9_-]", "");
+                JSONObject m = DepthService.meta(this, id);
+                if (m == null) return null;
+                Uri uri = Uri.parse(m.getString("uri"));
+                ContentResolver cr = getContentResolver();
+                long len;
+                try (AssetFileDescriptor afd = cr.openAssetFileDescriptor(uri, "r")) { len = afd.getLength(); }
+                String mime = cr.getType(uri); if (mime == null) mime = "video/mp4";
+                return ranged(req, mime, s -> {
+                    AssetFileDescriptor afd = cr.openAssetFileDescriptor(uri, "r");
+                    FileInputStream fi = afd.createInputStream();
+                    fi.getChannel().position(afd.getStartOffset() + s);
+                    return fi;
+                }, len);
+            }
+        } catch (Exception e) { Log.w(TAG, "media " + path, e); }
+        return null;
+    }
+
     private class AssetServer extends WebViewClient {
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             Uri u = request.getUrl();
             if (!HOST.equals(u.getHost())) return null;
             String path = u.getPath();
+            if (path != null && (path.startsWith("/ai/") || path.startsWith("/media/"))) {
+                WebResourceResponse r = serveMedia(request, path);
+                return r != null ? r : notFound();
+            }
             if (path == null || path.equals("/") || path.isEmpty()) path = "/index.html";
             if (path.contains("..")) return notFound();
             String ext = path.substring(path.lastIndexOf('.') + 1).toLowerCase();
@@ -255,10 +460,50 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
+        if (code == REQ_VIDEO) { onVideoPicked(result, data); return; }
         if (code != REQ_PICK || pendingFiles == null) return;
         Uri[] uris = null;
         if (result == RESULT_OK && data != null && data.getData() != null) uris = new Uri[]{data.getData()};
         pendingFiles.onReceiveValue(uris);
         pendingFiles = null;
+    }
+
+    private void onVideoPicked(int result, Intent data) {
+        if (result != RESULT_OK || data == null || data.getData() == null) {
+            sendEvent(jsonOf("type", "pickCancelled")); return;
+        }
+        Uri uri = data.getData();
+        try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception e) { Log.w(TAG, "persist", e); }
+        String name = displayName(uri);
+        String id = hash(uri.toString() + "|" + pendingQuality);
+        if (DepthService.meta(this, id) != null && new File(DepthService.dir(this), id + ".odv").exists()) {
+            sendEvent(jsonOf("type", "open", "id", id)); return;   // already converted
+        }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+        }
+        DepthService.start(this, id, uri, name, pendingQuality);
+        sendEvent(jsonOf("type", "queued", "id", id, "name", name));
+    }
+
+    private String displayName(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) return c.getString(0);
+        } catch (Exception ignored) { }
+        return "video";
+    }
+
+    private static String hash(String s) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-1").digest(s.getBytes("UTF-8"));
+            StringBuilder b = new StringBuilder(); for (int i = 0; i < 8; i++) b.append(String.format("%02x", d[i]));
+            return b.toString();
+        } catch (Exception e) { return Long.toHexString(s.hashCode() & 0xffffffffL); }
+    }
+
+    private static JSONObject jsonOf(String... kv) {
+        JSONObject o = new JSONObject();
+        try { for (int i = 0; i + 1 < kv.length; i += 2) o.put(kv[i], kv[i + 1]); } catch (Exception ignored) { }
+        return o;
     }
 }

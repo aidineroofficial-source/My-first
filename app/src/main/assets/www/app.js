@@ -4,9 +4,9 @@
 
 import * as THREE from './lib/three.module.js';
 import { HeadTracker } from './tracking.js';
-import { DepthEstimator, Inpainter, depthFromImage, prepareDepth, buildLayers, compositeFill, toTex, loadBitmap, toCanvas } from './depth.js';
+import { DepthEstimator, Inpainter, NATIVE, cancelFill, depthFromImage, prepareDepth, buildLayers, compositeFill, toTex, loadBitmap, toCanvas } from './depth.js';
 import { RoomScene, PhotoScene, VideoScene } from './scenes.js';
-import { openVideo, convertVideo, QUALITY } from './video.js';
+import { openVideo, convertVideo, QUALITY, openNativeVideo } from './video.js';
 import { MotionLoop } from './loop.js';
 
 // ---------- Settings --------------------------------------------------------------------------
@@ -153,6 +153,7 @@ const nextFrame = () => new Promise((r) => requestAnimationFrame(() => setTimeou
 
 async function showPhoto(canvasImg, depthRaw) {
   const token = ++photoToken;
+  cancelFill();   // never make a new photo wait behind the previous photo's fill
   busy('Building 3D…');
   await nextFrame();
   const prepared = prepareDepth(depthRaw, canvasImg);
@@ -182,8 +183,9 @@ async function enhance(token) {
     enhanceMsg = '';
     toast(`Layers ready${S.showStats ? ' in ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s' : ''} — lean to look around`);
   } catch (e) {
-    console.error(e); enhanceMsg = '';
-    if (token === photoToken) toast('Layer fill failed: ' + (e && e.message ? e.message : e));
+    enhanceMsg = '';
+    if (String(e && e.message) === 'cancelled' || token !== photoToken) return;
+    console.error(e); toast('Layer fill failed: ' + (e && e.message ? e.message : e));
   }
 }
 
@@ -234,6 +236,56 @@ async function loadVideoFile(file) {
   }
   busy(null);
 }
+// ---- Native (Android) background conversion: keeps running when you leave the app ----
+const jobBar = document.getElementById('jobBar');
+let jobPoll = 0;
+function showJob(ev) {
+  if (!ev) { jobBar.classList.add('hidden'); clearInterval(jobPoll); jobPoll = 0; return; }
+  jobBar.classList.remove('hidden');
+  const pct = Math.round((ev.p || 0) * 100);
+  jobBar.querySelector('.jbText').textContent = ev.stage === 'smoothing' ? 'Finishing 3D video…'
+    : `3D video ${pct}%` + (ev.eta > 1 ? ` · ${fmtTime(ev.eta)} left` : '') + ' · runs in background';
+  jobBar.querySelector('i').style.width = pct + '%';
+  if (!jobPoll) jobPoll = setInterval(() => { let st = null; try { st = JSON.parse(OnyxNative.videoStatus()); } catch {} if (st) showJob(st); else if (!jobBar.dataset.queued) showJob(null); }, 2000);
+}
+async function playNative(id) {
+  busy('Opening 3D video…');
+  try {
+    const { video, depth } = await openNativeVideo(id);
+    if (vscene.video && vscene.video !== video) vscene.clear();
+    vscene.set(video, depth); vscene.layout(SCREEN.W, SCREEN.H, S);
+    video.muted = !S.sound; video.currentTime = 0;
+    vscene.mesh && setScene('video');
+    await video.play().catch(() => {});
+  } catch (e) { console.error(e); toast(String(e.message || e)); }
+  busy(null);
+}
+window.onyxNative = (ev) => {
+  if (typeof ev === 'string') ev = JSON.parse(ev);
+  if (ev.type === 'queued') { jobBar.dataset.queued = '1'; showJob({ p: 0 }); toast('Converting in the background — you can leave the app'); }
+  else if (ev.type === 'progress') { delete jobBar.dataset.queued; showJob(ev); }
+  else if (ev.type === 'done') { delete jobBar.dataset.queued; showJob(null); renderVideoList(); if (!document.hidden) playNative(ev.id); }
+  else if (ev.type === 'error') { delete jobBar.dataset.queued; showJob(null); toast('Video failed: ' + ev.message); }
+  else if (ev.type === 'cancelled') { delete jobBar.dataset.queued; showJob(null); toast('Conversion cancelled'); }
+  else if (ev.type === 'open') playNative(ev.id);
+};
+function renderVideoList() {
+  const host = document.getElementById('videoList'); if (!host) return;
+  host.innerHTML = '';
+  if (!NATIVE) return;
+  let list = []; try { list = JSON.parse(OnyxNative.listVideos()); } catch {}
+  for (const m of list.slice(0, 12)) {
+    const row = document.createElement('div'); row.className = 'vrow';
+    const b = document.createElement('button'); b.className = 'vopen';
+    b.textContent = `${m.name} · ${Math.round(m.duration)} s · ${QUALITY[m.quality] ? QUALITY[m.quality].label : ''}`;
+    b.onclick = () => { panel.classList.add('hidden'); playNative(m.id); };
+    const x = document.createElement('button'); x.className = 'vdel'; x.textContent = '✕';
+    x.onclick = () => { if (vscene.video && vscene.video.src.endsWith(m.id)) { vscene.clear(); setScene('room'); } OnyxNative.deleteVideo(m.id); renderVideoList(); };
+    row.append(b, x); host.appendChild(row);
+  }
+}
+document.getElementById('jobCancel').addEventListener('click', () => { try { OnyxNative.cancelVideo(); } catch {} });
+
 const fmtTime = (s) => s >= 90 ? Math.round(s / 60) + ' min' : Math.round(s) + ' s';
 const videoInput = document.getElementById('videoFile');
 videoInput.addEventListener('change', () => { const f = videoInput.files && videoInput.files[0]; if (f) loadVideoFile(f); videoInput.value = ''; });
@@ -242,7 +294,7 @@ const fileInput = document.getElementById('file');
 fileInput.addEventListener('change', () => { const f = fileInput.files && fileInput.files[0]; if (f) loadPhotoFile(f); fileInput.value = ''; });
 
 function setScene(v) {
-  if (v === 'video' && !vscene.mesh) { S.scene = v; syncUI(); return; }   // wait for a video to be chosen
+  if (v === 'video' && !vscene.mesh) { S.scene = v; syncUI(); renderVideoList(); return; }   // wait for a video to be chosen
   S.scene = v; save(); syncUI();
   room.group.visible = v === 'room';
   photo.group.visible = v === 'photo';
@@ -331,7 +383,9 @@ function syncUI() {
 $('segScene').addEventListener('click', (e) => { const v = e.target.dataset.v; if (v) setScene(v); });
 $('segTrack').addEventListener('click', (e) => { const v = e.target.dataset.v; if (v) setTrack(v); });
 $('pickBtn').addEventListener('click', () => fileInput.click());
-$('pickVideoBtn').addEventListener('click', () => videoInput.click());
+$('pickVideoBtn').addEventListener('click', () => {
+  if (NATIVE) { panel.classList.add('hidden'); OnyxNative.pickVideo(S.videoQuality); } else videoInput.click();
+});
 $('segQuality').addEventListener('click', (e) => { const v = e.target.dataset.v; if (v) { S.videoQuality = v; save(); syncUI(); } });
 $('busyCancel').addEventListener('click', () => { convertCancel = true; });
 $('sampleBtn').addEventListener('click', loadSample);
@@ -396,10 +450,15 @@ function frame(now) {
 // ---------- Start --------------------------------------------------------------------------------
 
 // Test hook (used by automated checks; harmless on the phone).
-window.__onyx = { S, tracker, loop, vscene, loadVideoFile, recTap, playPreset, setScene, setTrack, loadSample, loadPhotoFile, estimator, inpainter, photo, room, SCREEN: () => SCREEN, enh: () => enhanceMsg };
+window.__onyx = { S, tracker, loop, vscene, loadVideoFile, playNative, NATIVE, recTap, playPreset, setScene, setTrack, loadSample, loadPhotoFile, estimator, inpainter, photo, room, SCREEN: () => SCREEN, enh: () => enhanceMsg };
 
 resize();
 syncUI();
 setScene(S.scene === 'video' ? 'room' : S.scene);
+if (NATIVE) {
+  renderVideoList();
+  try { const st = JSON.parse(OnyxNative.videoStatus()); if (st) showJob(st); } catch {}
+  try { const lv = OnyxNative.takeLaunchVideo(); if (lv) playNative(lv); } catch {}
+}
 requestAnimationFrame(frame);
 setTrack(S.track);

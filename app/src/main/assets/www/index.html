@@ -46,7 +46,8 @@
       <button data-v="balanced">Balanced</button>
       <button data-v="best">Best</button>
     </div>
-    <p class="hint">Up to 30 s. Converting takes a few minutes on the phone the first time; it's saved after that.</p>
+    <p class="hint">Converts in the background (you can leave the app — a notification shows progress). Up to 60 s (30 s on Best). Saved after that.</p>
+    <div id="videoList"></div>
   </div>
 
   <div class="label">Tracking</div>
@@ -83,6 +84,8 @@
     <button id="closeBtn" class="btn accent">Done</button>
   </div>
 </div>
+
+<div id="jobBar" class="hidden"><div class="jbText"></div><div class="jbTrack"><i></i></div><button id="jobCancel" aria-label="Cancel conversion">✕</button></div>
 
 <div id="busy" class="hidden"><div class="spin"></div><div id="busyText">Working…</div><button id="busyCancel" class="btn" style="flex:none;padding:9px 22px">Cancel</button></div>
 <div id="toast" class="hidden"></div>
