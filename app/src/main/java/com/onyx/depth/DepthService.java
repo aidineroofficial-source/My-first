@@ -205,10 +205,12 @@ public class DepthService extends Service {
             final BlockingQueue<float[]> q = new ArrayBlockingQueue<>(3);
             final float[] POISON = new float[0];
             final Exception[] decErr = new Exception[1];
+            final long[] decMs = {0};
             Thread decoder = new Thread(() -> {
                 try {
                     int[] px = new int[mw * mh];
                     for (int i = startAt; i < n && !cancel; i++) {
+                        long d0 = System.currentTimeMillis();
                         long us = (long) (Math.min(duration - 0.02f, i / (float) fps) * 1_000_000L);
                         Bitmap b = Build.VERSION.SDK_INT >= 27
                                 ? dec.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, mw, mh)
@@ -217,14 +219,16 @@ public class DepthService extends Service {
                         if (b == null) throw new Exception("Could not decode frame " + i);
                         if (b.getWidth() != mw || b.getHeight() != mh) { Bitmap s = Bitmap.createScaledBitmap(b, mw, mh, true); if (s != b) b.recycle(); b = s; }
                         b.getPixels(px, 0, mw, 0, 0, mw, mh); b.recycle();
-                        q.put(AiEngine.argbToChw(px, mw, mh));
+                        float[] chw = AiEngine.argbToChw(px, mw, mh);
+                        decMs[0] += System.currentTimeMillis() - d0;
+                        q.put(chw);
                     }
                 } catch (Exception e) { decErr[0] = e; }
                 try { q.put(POISON); } catch (InterruptedException ignored) { }
             }, "onyx-decode");
             decoder.start();
 
-            long t0 = System.currentTimeMillis(), lastUi = 0;
+            long t0 = System.currentTimeMillis(), lastUi = 0, aiMs = 0;
             int k = startAt;
             try (FileOutputStream fos = new FileOutputStream(raw, true); BufferedOutputStream out = new BufferedOutputStream(fos, frameBytes)) {
                 ByteBuffer bb = ByteBuffer.allocate(frameBytes).order(ByteOrder.LITTLE_ENDIAN);
@@ -235,7 +239,10 @@ public class DepthService extends Service {
                     if (cancel) break;
                     OrtSession.RunOptions ro = new OrtSession.RunOptions(); runOpts = ro;
                     float[] d;
+                    long a0 = System.currentTimeMillis();
                     try { d = ai.depth(in, mw, mh, od, ro); } finally { runOpts = null; try { ro.close(); } catch (Exception ignored) { } }
+                    aiMs += System.currentTimeMillis() - a0;
+                    if ((k - startAt) % 10 == 9) Log.i(TAG, "frame " + (k + 1) + "/" + n + " avg decode " + decMs[0] / (k - startAt + 1) + " ms, avg AI " + aiMs / (k - startAt + 1) + " ms");
                     bb.clear(); bb.asFloatBuffer().put(d); out.write(bb.array(), 0, frameBytes);
                     k++;
                     if (k % 8 == 0) { out.flush(); fos.getFD().sync(); }   // checkpoint

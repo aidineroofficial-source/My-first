@@ -70,14 +70,32 @@ public final class AiEngine {
         return f;
     }
 
+    /**
+     * The first load optimises the graph (slow for the fill model: ~10 s) and saves the result;
+     * later loads read the pre-optimised copy, which is much faster.
+     */
     private OrtSession open(String name) throws Exception {
-        OrtSession.SessionOptions so = new OrtSession.SessionOptions();
-        so.setIntraOpNumThreads(threads());
-        so.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+        File src = model(name);
+        File opt = new File(src.getParentFile(), name + ".opt-" + src.length() + ".onnx");
         long t0 = System.currentTimeMillis();
-        OrtSession s = env.createSession(model(name).getAbsolutePath(), so);
+        if (opt.exists()) {
+            try {
+                OrtSession s = env.createSession(opt.getAbsolutePath(), options(null, OrtSession.SessionOptions.OptLevel.BASIC_OPT));
+                Log.i(TAG, "loaded " + name + " (cached) in " + (System.currentTimeMillis() - t0) + " ms, threads=" + threads());
+                return s;
+            } catch (Exception e) { Log.w(TAG, "cached model unusable, rebuilding", e); opt.delete(); }
+        }
+        OrtSession s = env.createSession(src.getAbsolutePath(), options(opt.getAbsolutePath(), OrtSession.SessionOptions.OptLevel.EXTENDED_OPT));
         Log.i(TAG, "loaded " + name + " in " + (System.currentTimeMillis() - t0) + " ms, threads=" + threads());
         return s;
+    }
+
+    private OrtSession.SessionOptions options(String saveTo, OrtSession.SessionOptions.OptLevel level) throws Exception {
+        OrtSession.SessionOptions so = new OrtSession.SessionOptions();
+        so.setIntraOpNumThreads(threads());
+        so.setOptimizationLevel(level);
+        if (saveTo != null) so.setOptimizedModelFilePath(saveTo);
+        return so;
     }
 
     synchronized OrtSession depthSession() throws Exception { if (depth == null) depth = open(DEPTH_MODEL); return depth; }

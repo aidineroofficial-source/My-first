@@ -133,8 +133,19 @@ export async function openNativeVideo(id) {
   const depthP = fetch('./media/depth/' + id).then((r) => { if (!r.ok) throw new Error('3D data missing'); return r.arrayBuffer(); });
   const v = document.createElement('video');
   v.muted = true; v.playsInline = true; v.preload = 'auto'; v.loop = true;
-  v.src = './media/video/' + id;
-  await new Promise((res, rej) => { v.onloadedmetadata = res; v.onerror = () => rej(new Error('Could not open the original video (moved or deleted?)')); });
+  const tryLoad = (src, ms) => new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error('timeout')), ms);
+    v.onloadedmetadata = () => { clearTimeout(t); res(); };
+    v.onerror = () => { clearTimeout(t); rej(new Error('media error')); };
+    v.src = src;
+  });
+  try { await tryLoad('./media/video/' + id, 6000); }
+  catch {
+    // Fallback: read the whole clip into memory (always works, uses more RAM).
+    const r = await fetch('./media/video/' + id);
+    if (!r.ok) throw new Error('Could not open the original video (moved or deleted?)');
+    await tryLoad(URL.createObjectURL(await r.blob()), 15000).catch(() => { throw new Error('Could not play this video'); });
+  }
   if (v.readyState < 2) await new Promise((r) => { v.onloadeddata = r; setTimeout(r, 3000); });
   return { video: v, depth: parseODV(await depthP) };
 }

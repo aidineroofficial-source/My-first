@@ -180,6 +180,12 @@ public class MainActivity extends Activity {
     protected void onPause() { if (web != null) web.onPause(); super.onPause(); }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW) AiEngine.get(this).releaseFill();
+    }
+
+    @Override
     protected void onDestroy() { if (web != null) web.destroy(); super.onDestroy(); }
 
     @Override
@@ -228,7 +234,6 @@ public class MainActivity extends Activity {
                     writeBytes(new File(aiDir(), id + ".bin"), out);
                     aiReply(id, new JSONObject().put("ok", true).put("ms", System.currentTimeMillis() - t0));
                 } catch (Throwable e) { aiFail(id, e); }
-                finally { ai.releaseFill(); }
             });
         }
 
@@ -316,7 +321,7 @@ public class MainActivity extends Activity {
                 if (left <= 0) return -1; int r = super.read(b, off, (int) Math.min(len, left)); if (r > 0) left -= r; return r;
             }
         };
-        h.put("Content-Length", String.valueOf(count));
+        // (No Content-Length: WebView adds its own, and a duplicate breaks the video player.)
         if (partial) h.put("Content-Range", "bytes " + start + "-" + end + "/" + length);
         return new WebResourceResponse(mime, null, partial ? 206 : 200, partial ? "Partial Content" : "OK", h, limited);
     }
