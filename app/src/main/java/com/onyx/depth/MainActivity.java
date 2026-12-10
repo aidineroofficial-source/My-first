@@ -348,12 +348,14 @@ public class MainActivity extends Activity {
                 Uri uri = Uri.parse(m.getString("uri"));
                 ContentResolver cr = getContentResolver();
                 long len;
-                try (AssetFileDescriptor afd = cr.openAssetFileDescriptor(uri, "r")) { len = afd.getLength(); }
+                try (android.os.ParcelFileDescriptor pfd = cr.openFileDescriptor(uri, "r")) { len = pfd.getStatSize(); }
                 String mime = cr.getType(uri); if (mime == null) mime = "video/mp4";
+                // Plain file stream on the descriptor: its channel position really moves (the asset-fd
+                // stream on newer Android reads from its own offset and ignores seeks).
                 return ranged(req, mime, s -> {
-                    AssetFileDescriptor afd = cr.openAssetFileDescriptor(uri, "r");
-                    FileInputStream fi = afd.createInputStream();
-                    fi.getChannel().position(afd.getStartOffset() + s);
+                    android.os.ParcelFileDescriptor pfd = cr.openFileDescriptor(uri, "r");
+                    FileInputStream fi = new android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd);
+                    fi.getChannel().position(s);
                     return fi;
                 }, len);
             }
