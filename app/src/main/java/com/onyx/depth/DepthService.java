@@ -206,22 +206,39 @@ public class DepthService extends Service {
             final float[] POISON = new float[0];
             final Exception[] decErr = new Exception[1];
             final long[] decMs = {0};
+            final int[] produced = {startAt};
+            final long[] targets = new long[n];
+            for (int i = 0; i < n; i++) targets[i] = (long) (Math.min(duration - 0.02f, i / (float) fps) * 1_000_000L);
+            final Uri srcUri = uri; final int rotation = rot;
             Thread decoder = new Thread(() -> {
                 try {
-                    int[] px = new int[mw * mh];
-                    for (int i = startAt; i < n && !cancel; i++) {
-                        long d0 = System.currentTimeMillis();
-                        long us = (long) (Math.min(duration - 0.02f, i / (float) fps) * 1_000_000L);
-                        Bitmap b = Build.VERSION.SDK_INT >= 27
-                                ? dec.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, mw, mh)
-                                : dec.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST);
-                        if (b == null) b = dec.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-                        if (b == null) throw new Exception("Could not decode frame " + i);
-                        if (b.getWidth() != mw || b.getHeight() != mh) { Bitmap s = Bitmap.createScaledBitmap(b, mw, mh, true); if (s != b) b.recycle(); b = s; }
-                        b.getPixels(px, 0, mw, 0, 0, mw, mh); b.recycle();
-                        float[] chw = AiEngine.argbToChw(px, mw, mh);
-                        decMs[0] += System.currentTimeMillis() - d0;
-                        q.put(chw);
+                    // 1) Fast path: hardware decoder, one sequential pass.
+                    try (FrameSource fs = new FrameSource(this, srcUri, rotation)) {
+                        long[] tLast = {System.currentTimeMillis()};
+                        fs.run(targets, startAt, mw, mh, (i, chw) -> {
+                            decMs[0] += System.currentTimeMillis() - tLast[0];
+                            q.put(chw); produced[0] = i + 1;
+                            tLast[0] = System.currentTimeMillis();
+                        }, () -> cancel);
+                    } catch (Exception fast) {
+                        if (cancel) throw fast;
+                        Log.w(TAG, "fast decoder failed at frame " + produced[0] + ", using fallback", fast);
+                        // 2) Fallback: frame grabber (slower, works with anything Android can open).
+                        int[] px = new int[mw * mh];
+                        for (int i = produced[0]; i < n && !cancel; i++) {
+                            long d0 = System.currentTimeMillis();
+                            long us = targets[i];
+                            Bitmap b = Build.VERSION.SDK_INT >= 27
+                                    ? dec.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, mw, mh)
+                                    : dec.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST);
+                            if (b == null) b = dec.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                            if (b == null) throw new Exception("Could not decode frame " + i);
+                            if (b.getWidth() != mw || b.getHeight() != mh) { Bitmap sc = Bitmap.createScaledBitmap(b, mw, mh, true); if (sc != b) b.recycle(); b = sc; }
+                            b.getPixels(px, 0, mw, 0, 0, mw, mh); b.recycle();
+                            float[] chw = AiEngine.argbToChw(px, mw, mh);
+                            decMs[0] += System.currentTimeMillis() - d0;
+                            q.put(chw); produced[0] = i + 1;
+                        }
                     }
                 } catch (Exception e) { decErr[0] = e; }
                 try { q.put(POISON); } catch (InterruptedException ignored) { }
@@ -242,7 +259,7 @@ public class DepthService extends Service {
                     long a0 = System.currentTimeMillis();
                     try { d = ai.depth(in, mw, mh, od, ro); } finally { runOpts = null; try { ro.close(); } catch (Exception ignored) { } }
                     aiMs += System.currentTimeMillis() - a0;
-                    if ((k - startAt) % 10 == 9) Log.i(TAG, "frame " + (k + 1) + "/" + n + " avg decode " + decMs[0] / (k - startAt + 1) + " ms, avg AI " + aiMs / (k - startAt + 1) + " ms");
+                    if ((k - startAt) % 10 == 9) Log.i(TAG, "frame " + (k + 1) + "/" + n + " avg decode-wait " + decMs[0] / (k - startAt + 1) + " ms, avg AI " + aiMs / (k - startAt + 1) + " ms");
                     bb.clear(); bb.asFloatBuffer().put(d); out.write(bb.array(), 0, frameBytes);
                     k++;
                     if (k % 8 == 0) { out.flush(); fos.getFD().sync(); }   // checkpoint
