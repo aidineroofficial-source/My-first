@@ -201,6 +201,16 @@ public class MainActivity extends Activity {
     private class Bridge {
         @JavascriptInterface public boolean hasNativeAI() { return true; }
         @JavascriptInterface public int aiThreads() { return AiEngine.threads(); }
+        /** Benchmark thread counts on this phone; returns JSON {threads: ms}. Runs synchronously. */
+        @JavascriptInterface public String aiBench(String threadList, int w, int h, int runs) {
+            JSONObject o = new JSONObject();
+            for (String t : threadList.split(",")) {
+                try { o.put(t, AiEngine.get(MainActivity.this).bench(Integer.parseInt(t.trim()), w, h, runs)); }
+                catch (Exception e) { try { o.put(t, "err " + e.getMessage()); } catch (Exception ignored) { } }
+            }
+            return o.toString();
+        }
+        @JavascriptInterface public void aiSetThreads(int n) { AiEngine.get(MainActivity.this).setThreads(n); }
 
         /** Depth for an RGB image (base64, w×h×3). Result → /ai/ID.bin (float32), then __nativeAI(id, info). */
         @JavascriptInterface

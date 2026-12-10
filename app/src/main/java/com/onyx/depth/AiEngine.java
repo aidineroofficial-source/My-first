@@ -47,11 +47,44 @@ public final class AiEngine {
     private volatile OrtSession.RunOptions fillRun;
     private volatile int fillGen = 0;
 
-    private AiEngine(Context c) { ctx = c; }
+    private AiEngine(Context c) {
+        ctx = c;
+        forcedThreads = c.getSharedPreferences("ai", Context.MODE_PRIVATE).getInt("threads", 0);
+    }
 
+    /** Thread count: tuned by bench() on the device (saved), else half the cores (max 4). */
+    static volatile int forcedThreads = 0;
     static int threads() {
-        // Pixel 6 Pro: 2 big + 2 mid + 4 little cores. Use the fast ones.
+        if (forcedThreads > 0) return forcedThreads;
         return Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
+    }
+
+    /** Time the depth model at w×h with a given thread count (fresh session). Returns median ms. */
+    long bench(int threads, int w, int h, int runs) throws Exception {
+        File src = model(DEPTH_MODEL);
+        OrtSession.SessionOptions so = new OrtSession.SessionOptions();
+        so.setIntraOpNumThreads(threads);
+        so.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.EXTENDED_OPT);
+        try (OrtSession s = env.createSession(src.getAbsolutePath(), so)) {
+            float[] in = new float[3 * w * h];
+            String name = s.getInputNames().iterator().next();
+            long[] t = new long[runs];
+            for (int r = -1; r < runs; r++) {
+                long t0 = System.nanoTime();
+                try (OnnxTensor x = OnnxTensor.createTensor(env, FloatBuffer.wrap(in), new long[]{1, 3, h, w});
+                     OrtSession.Result res = s.run(Collections.singletonMap(name, x))) { }
+                if (r >= 0) t[r] = (System.nanoTime() - t0) / 1_000_000;
+            }
+            java.util.Arrays.sort(t);
+            return t[runs / 2];
+        }
+    }
+
+    /** Use a thread count from now on (reloads the depth model). */
+    synchronized void setThreads(int n) {
+        forcedThreads = n;
+        if (depth != null) { try { depth.close(); } catch (Exception ignored) { } depth = null; }
+        ctx.getSharedPreferences("ai", Context.MODE_PRIVATE).edit().putInt("threads", n).apply();
     }
 
     private File model(String name) throws IOException {
