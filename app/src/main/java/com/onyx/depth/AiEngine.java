@@ -87,7 +87,7 @@ public final class AiEngine {
         ctx.getSharedPreferences("ai", Context.MODE_PRIVATE).edit().putInt("threads", n).apply();
     }
 
-    private File model(String name) throws IOException {
+    File model(String name) throws IOException {
         File dir = new File(ctx.getFilesDir(), "models");
         if (!dir.exists() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
         File f = new File(dir, name);

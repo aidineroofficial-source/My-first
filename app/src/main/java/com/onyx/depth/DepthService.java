@@ -183,14 +183,34 @@ public class DepthService extends Service {
             final int n = Math.max(2, Math.round(duration * fps));
             // Model size: long side fixed, short side keeps the shape (multiples of 14).
             int shortSide = Math.max(14, Math.round(longSide * (float) Math.min(vw, vh) / Math.max(vw, vh) / 14f) * 14);
-            final int mw = vw >= vh ? longSide : shortSide, mh = vw >= vh ? shortSide : longSide;
+            final int cmw = vw >= vh ? longSide : shortSide, cmh = vw >= vh ? shortSide : longSide;
 
-            // Probe output size once.
             AiEngine ai = AiEngine.get(this);
             File raw = new File(dir(this), id + ".raw");
             int[] od = new int[2];
-            ai.depth(new float[3 * mw * mh], mw, mh, od, null);
-            final int ow = od[0], oh = od[1], frameBytes = ow * oh * 4;
+            // Engine: GPU first (not limited by Android's background CPU rules), CPU as fallback.
+            // A resumed job keeps the engine it started with, so saved frames stay compatible.
+            String engine = job.optString("engine", "");
+            GpuDepth gpuEng = null;
+            if (!"cpu".equals(engine) && !prefs(this).getBoolean("noGpu", false)) {
+                try { gpuEng = new GpuDepth(ai.model(GpuDepth.MODEL)); }
+                catch (Throwable t) {
+                    Log.w(TAG, "GPU unavailable, using CPU", t);
+                    if ("gpu".equals(engine)) raw.delete();   // frames from a GPU run can't be mixed with CPU ones
+                }
+            }
+            engine = gpuEng != null ? "gpu" : "cpu";
+            job.put("engine", engine);
+            prefs(this).edit().putString("job", job.toString()).commit();
+            final GpuDepth gpu = gpuEng;
+            final int mw, mh, ow, oh;
+            if (gpu != null) { mw = mh = ow = oh = GpuDepth.S; }
+            else {
+                mw = cmw; mh = cmh;
+                ai.depth(new float[3 * mw * mh], mw, mh, od, null);   // probe output size
+                ow = od[0]; oh = od[1];
+            }
+            final int frameBytes = ow * oh * 4;
             // Resume: keep only whole frames already on disk.
             int done = 0;
             if (raw.exists()) {
@@ -198,7 +218,7 @@ public class DepthService extends Service {
                 try (RandomAccessFile f = new RandomAccessFile(raw, "rw")) { f.setLength((long) done * frameBytes); }
             }
             final int startAt = done;
-            Log.i(TAG, "convert " + id + " n=" + n + " model=" + mw + "x" + mh + " out=" + ow + "x" + oh + " resumeAt=" + startAt);
+            Log.i(TAG, "convert " + id + " engine=" + engine + " n=" + n + " model=" + mw + "x" + mh + " out=" + ow + "x" + oh + " resumeAt=" + startAt);
 
             // Decoder thread → queue → AI (this thread). Decoding the next frame overlaps the AI.
             final MediaMetadataRetriever dec = mmr;
@@ -257,7 +277,16 @@ public class DepthService extends Service {
                     OrtSession.RunOptions ro = new OrtSession.RunOptions(); runOpts = ro;
                     float[] d;
                     long a0 = System.currentTimeMillis();
-                    try { d = ai.depth(in, mw, mh, od, ro); } finally { runOpts = null; try { ro.close(); } catch (Exception ignored) { } }
+                    try {
+                        if (gpu != null) {
+                            try { d = gpu.run(in); }
+                            catch (Throwable g) {
+                                // GPU died mid-job: restart this video on the CPU (frames must match).
+                                prefs(this).edit().putBoolean("noGpu", true).commit();
+                                throw new GpuFailed(g);
+                            }
+                        } else d = ai.depth(in, mw, mh, od, ro);
+                    } finally { runOpts = null; try { ro.close(); } catch (Exception ignored) { } }
                     aiMs += System.currentTimeMillis() - a0;
                     if ((k - startAt) % 10 == 9) Log.i(TAG, "frame " + (k + 1) + "/" + n + " avg decode-wait " + decMs[0] / (k - startAt + 1) + " ms, avg AI " + aiMs / (k - startAt + 1) + " ms");
                     bb.clear(); bb.asFloatBuffer().put(d); out.write(bb.array(), 0, frameBytes);
@@ -276,6 +305,7 @@ public class DepthService extends Service {
                 out.flush();
             }
             decoder.interrupt();
+            if (gpu != null) gpu.close();
             if (cancel) { cleanup(id); emit(new JSONObject().put("type", "cancelled").put("id", id)); return; }
             if (decErr[0] != null) throw decErr[0];
 
@@ -290,6 +320,17 @@ public class DepthService extends Service {
             prefs(this).edit().remove("job").commit();
             notifyDone(id, name, name + " is ready — tap to watch", true);
             emit(new JSONObject().put("type", "done").put("id", id).put("meta", meta));
+        } catch (GpuFailed gf) {
+            Log.e(TAG, "GPU failed mid-job, restarting on CPU", gf.getCause());
+            try {
+                new File(dir(this), id + ".raw").delete();
+                JSONObject j = new JSONObject(jobJson); j.put("engine", "cpu");
+                prefs(this).edit().putString("job", j.toString()).commit();
+                if (mmr != null) { try { mmr.release(); } catch (Exception ignored) { } mmr = null; }
+                if (wake != null && wake.isHeld()) wake.release();
+                runJob(j.toString());
+                return;
+            } catch (Exception ignored) { }
         } catch (Throwable e) {
             Log.e(TAG, "convert failed", e);
             if (cancel) { cleanup(id); try { emit(new JSONObject().put("type", "cancelled").put("id", id)); } catch (Exception ignored) { } }
@@ -307,6 +348,8 @@ public class DepthService extends Service {
             stopSelf();
         }
     }
+
+    static final class GpuFailed extends Exception { GpuFailed(Throwable c) { super(c); } }
 
     private void cleanup(String id) { new File(dir(this), id + ".raw").delete(); prefs(this).edit().remove("job").commit(); }
 

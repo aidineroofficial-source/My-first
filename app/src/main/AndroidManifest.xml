@@ -24,6 +24,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Let the GPU delegate use the phone's OpenCL driver when it is available. -->
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <uses-native-library android:name="libOpenCL-pixel.so" android:required="false" />
+        <uses-native-library android:name="libGLES_mali.so" android:required="false" />
         <service android:name=".DepthService" android:exported="false"
             android:foregroundServiceType="dataSync" android:stopWithTask="false" />
     </application>

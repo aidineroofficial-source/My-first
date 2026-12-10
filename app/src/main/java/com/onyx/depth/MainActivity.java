@@ -210,6 +210,21 @@ public class MainActivity extends Activity {
             }
             return o.toString();
         }
+        /** Benchmark the GPU depth engine: JSON {initMs, medianMs} or {error}. */
+        @JavascriptInterface public String aiBenchGpu(int runs) {
+            JSONObject o = new JSONObject();
+            try {
+                long t0 = System.currentTimeMillis();
+                try (GpuDepth g = new GpuDepth(AiEngine.get(MainActivity.this).model(GpuDepth.MODEL))) {
+                    o.put("initMs", System.currentTimeMillis() - t0);
+                    float[] in = new float[3 * GpuDepth.S * GpuDepth.S];
+                    long[] t = new long[runs];
+                    for (int r = 0; r < runs; r++) { long a = System.nanoTime(); g.run(in); t[r] = (System.nanoTime() - a) / 1_000_000; }
+                    java.util.Arrays.sort(t); o.put("medianMs", t[runs / 2]);
+                }
+            } catch (Throwable e) { try { o.put("error", String.valueOf(e)); } catch (Exception ignored) { } }
+            return o.toString();
+        }
         @JavascriptInterface public void aiSetThreads(int n) { AiEngine.get(MainActivity.this).setThreads(n); }
 
         /** Depth for an RGB image (base64, w×h×3). Result → /ai/ID.bin (float32), then __nativeAI(id, info). */
