@@ -29,6 +29,7 @@ public final class AiEngine {
     private static final String TAG = "OnyxDepth";
     static final String DEPTH_MODEL = "depth_anything_v2_small_q8.onnx";
     static final String FILL_MODEL = "lama_inpaint.onnx";
+    static final String MATTE_MODEL = "modnet_matte.onnx";
     private static final float[] MEAN = {0.485f, 0.456f, 0.406f}, STD = {0.229f, 0.224f, 0.225f};
 
     private static AiEngine inst;
@@ -39,7 +40,7 @@ public final class AiEngine {
 
     private final Context ctx;
     private final OrtEnvironment env = OrtEnvironment.getEnvironment();
-    private OrtSession depth, fill;
+    private OrtSession depth, fill, matte;
     /** Photo depth jobs (fast, never wait behind a fill). */
     final ExecutorService depthExec = Executors.newSingleThreadExecutor();
     /** Background fill jobs (slow, cancellable). */
@@ -136,6 +137,19 @@ public final class AiEngine {
 
     synchronized OrtSession depthSession() throws Exception { if (depth == null) depth = open(DEPTH_MODEL); return depth; }
     synchronized OrtSession fillSession() throws Exception { if (fill == null) fill = open(FILL_MODEL); return fill; }
+    synchronized OrtSession matteSession() throws Exception { if (matte == null) matte = open(MATTE_MODEL); return matte; }
+
+    /** MODNet portrait matte for packed RGB (w, h multiples of 32). Returns alpha 0..1, w×h. */
+    public float[] matte(byte[] rgb, int w, int h) throws Exception {
+        int n = w * h; float[] in = new float[3 * n];
+        for (int i = 0; i < n; i++) for (int c = 0; c < 3; c++) in[i + c * n] = ((rgb[i * 3 + c] & 0xFF) / 255f - 0.5f) / 0.5f;
+        OrtSession s = matteSession();
+        try (OnnxTensor t = OnnxTensor.createTensor(env, FloatBuffer.wrap(in), new long[]{1, 3, h, w});
+             OrtSession.Result r = s.run(Collections.singletonMap(s.getInputNames().iterator().next(), t))) {
+            FloatBuffer fb = ((OnnxTensor) r.get(0)).getFloatBuffer();
+            float[] out = new float[fb.remaining()]; fb.get(out); return out;
+        }
+    }
 
     public synchronized void releaseFill() {
         if (fill != null) { try { fill.close(); } catch (Exception ignored) { } fill = null; }

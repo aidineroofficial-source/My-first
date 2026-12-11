@@ -61,6 +61,7 @@ public class MainActivity extends Activity {
     private static final int REQ_NOTIF = 14;
 
     private static WeakReference<MainActivity> current = new WeakReference<>(null);
+    private final Map<String, String[]> pendingSaves = new java.util.concurrent.ConcurrentHashMap<>();
     private String pendingQuality = "balanced";
     private String launchVideo;
 
@@ -262,6 +263,45 @@ public class MainActivity extends Activity {
                     aiReply(id, new JSONObject().put("ok", true).put("ms", System.currentTimeMillis() - t0));
                 } catch (Throwable e) { aiFail(id, e); }
             });
+        }
+
+        /** Subject matte (MODNet) for RGB w×h. Result → /ai/ID.bin (float32 alpha). */
+        @JavascriptInterface
+        public void aiMatte(String id, String b64, int w, int h) {
+            final byte[] rgb = Base64.decode(b64, Base64.DEFAULT);
+            AiEngine ai = AiEngine.get(MainActivity.this);
+            ai.depthExec.submit(() -> {
+                long t0 = System.currentTimeMillis();
+                try {
+                    float[] o = ai.matte(rgb, w, h);
+                    ByteBuffer bb = ByteBuffer.allocate(o.length * 4).order(ByteOrder.LITTLE_ENDIAN);
+                    bb.asFloatBuffer().put(o);
+                    writeBytes(new File(aiDir(), id + ".bin"), bb.array());
+                    aiReply(id, new JSONObject().put("ok", true).put("w", w).put("h", h).put("ms", System.currentTimeMillis() - t0));
+                } catch (Throwable e) { aiFail(id, e); }
+            });
+        }
+
+        // ---- Save exports (MP4 / GIF) to the phone's gallery, streamed in base64 chunks ----
+        @JavascriptInterface public String saveBegin(String name, String mime) {
+            try {
+                String id = "s" + System.nanoTime();
+                File f = new File(getCacheDir(), id + ".part"); f.delete();
+                pendingSaves.put(id, new String[]{name, mime, f.getPath()});
+                return id;
+            } catch (Exception e) { return ""; }
+        }
+        @JavascriptInterface public boolean saveAppend(String id, String b64) {
+            String[] s = pendingSaves.get(id); if (s == null) return false;
+            try (FileOutputStream o = new FileOutputStream(s[2], true)) { o.write(Base64.decode(b64, Base64.DEFAULT)); return true; }
+            catch (Exception e) { Log.e(TAG, "save append", e); return false; }
+        }
+        @JavascriptInterface public String saveFinish(String id) {
+            String[] s = pendingSaves.remove(id); if (s == null) return "error: unknown save";
+            File f = new File(s[2]);
+            try { return saveToGallery(f, s[0], s[1]); }
+            catch (Exception e) { Log.e(TAG, "save", e); return "error: " + e.getMessage(); }
+            finally { f.delete(); }
         }
 
         @JavascriptInterface public void aiCancelFill() { AiEngine.get(MainActivity.this).cancelFill(); }
@@ -542,5 +582,26 @@ public class MainActivity extends Activity {
         JSONObject o = new JSONObject();
         try { for (int i = 0; i + 1 < kv.length; i += 2) o.put(kv[i], kv[i + 1]); } catch (Exception ignored) { }
         return o;
+    }
+
+    /** Copy a finished export into the gallery (Movies/ or Pictures/ "Onyx Depth"). */
+    private String saveToGallery(File f, String name, String mime) throws Exception {
+        if (Build.VERSION.SDK_INT < 29) throw new Exception("needs Android 10+");
+        boolean video = mime.startsWith("video/");
+        android.content.ContentValues cv = new android.content.ContentValues();
+        cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+        cv.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime);
+        cv.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, (video ? "Movies" : "Pictures") + "/Onyx Depth");
+        cv.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+        Uri coll = video ? android.provider.MediaStore.Video.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                         : android.provider.MediaStore.Images.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY);
+        Uri uri = getContentResolver().insert(coll, cv);
+        if (uri == null) throw new Exception("gallery insert failed");
+        try (java.io.OutputStream out = getContentResolver().openOutputStream(uri); FileInputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[1 << 16]; int k; while ((k = in.read(buf)) > 0) out.write(buf, 0, k);
+        }
+        cv.clear(); cv.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+        getContentResolver().update(uri, cv, null, null);
+        return "ok:" + (video ? "Movies" : "Pictures") + "/Onyx Depth/" + name;
     }
 }

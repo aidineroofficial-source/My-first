@@ -25,6 +25,7 @@ export function cancelFill() { if (NATIVE) { try { window.OnyxNative.aiCancelFil
 
 const DEPTH_URL = './models/depth_anything_v2_small_q8.onnx';
 const LAMA_URL = './models/lama_inpaint.onnx';
+const MATTE_URL = './models/modnet_matte.onnx';
 const LSIZE = 512;
 const MEAN = [0.485, 0.456, 0.406], STD = [0.229, 0.224, 0.225];
 
@@ -329,4 +330,157 @@ export function depthLUT(arrays, halfToFloat) {
   const lo = lut[0], hi = lut[255] - lo || 1;
   for (let i = 0; i < 256; i++) lut[i] = (lut[i] - lo) / hi;
   return lut;
+}
+
+// ---------- Pop Mode: subject cutout, pivot, instant fill ------------------------------------------
+
+/** MODNet portrait matte (hair-level). Returns Float32 alpha at the photo's work resolution. */
+export class Matter {
+  async matte(photo, ww, wh) {
+    const short = 512, r = short / Math.min(photo.width, photo.height);
+    const w = Math.max(32, Math.round(photo.width * r / 32) * 32), h = Math.max(32, Math.round(photo.height * r / 32) * 32);
+    const px = pixels(photo, w, h), n = w * h;
+    let a;
+    if (NATIVE) {
+      const { id, info } = await callNative((id) => window.OnyxNative.aiMatte(id, b64(rgbBytes(px, n)), w, h));
+      if (!info.ok) throw new Error(info.error || 'matte failed');
+      this.lastMs = info.ms;
+      a = new Float32Array(await takeResult(id));
+    } else {
+      const info = await ai.load('matte', MATTE_URL);
+      const input = new Float32Array(3 * n);
+      for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) input[i + c * n] = (px[i * 4 + c] / 255 - 0.5) / 0.5;
+      const res = await ai.run('matte', { [info.inputNames[0]]: { data: input, dims: [1, 3, h, w] } });
+      this.lastMs = res.ms; a = Float32Array.from(res.outputs[info.outputNames[0]].data);
+    }
+    return resample(a, w, h, ww, wh);
+  }
+}
+
+function resample(a, w, h, W, H) {
+  const o = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const fy = Math.max(0, (y + 0.5) * h / H - 0.5), y0 = Math.floor(fy), y1 = Math.min(h - 1, y0 + 1), ty = fy - y0;
+    for (let x = 0; x < W; x++) {
+      const fx = Math.max(0, (x + 0.5) * w / W - 0.5), x0 = Math.floor(fx), x1 = Math.min(w - 1, x0 + 1), tx = fx - x0;
+      o[y * W + x] = (a[y0 * w + x0] * (1 - tx) + a[y0 * w + x1] * tx) * (1 - ty) + (a[y1 * w + x0] * (1 - tx) + a[y1 * w + x1] * tx) * ty;
+    }
+  }
+  return o;
+}
+
+/**
+ * Push-pull fill: fills unknown pixels (weight 0) smoothly from the surrounding known ones.
+ * channels: array of Float32Array (w×h); weight: Float32Array 0..1 (1 = known). Fast (~ms).
+ */
+export function pushPull(channels, weight, w, h) {
+  const C = channels.length;
+  const lv = [{ w, h, wt: Float32Array.from(weight), v: channels.map((ch) => { const o = new Float32Array(w * h); for (let i = 0; i < o.length; i++) o[i] = ch[i] * weight[i]; return o; }) }];
+  while (lv[lv.length - 1].w > 1 || lv[lv.length - 1].h > 1) {
+    const p = lv[lv.length - 1], W = Math.max(1, Math.ceil(p.w / 2)), H = Math.max(1, Math.ceil(p.h / 2));
+    const wt = new Float32Array(W * H), v = Array.from({ length: C }, () => new Float32Array(W * H));
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      let sw = 0; const sv = new Float32Array(C);
+      for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
+        const X = Math.min(p.w - 1, 2 * x + dx), Y = Math.min(p.h - 1, 2 * y + dy), i = Y * p.w + X;
+        sw += p.wt[i]; for (let c = 0; c < C; c++) sv[c] += p.v[c][i];
+      }
+      const nw = Math.min(1, sw), k = sw > 0 ? nw / sw : 0, j = y * W + x;
+      wt[j] = nw; for (let c = 0; c < C; c++) v[c][j] = sv[c] * k;
+    }
+    lv.push({ w: W, h: H, wt, v });
+  }
+  for (let l = lv.length - 2; l >= 0; l--) {
+    const p = lv[l], q = lv[l + 1];
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
+      const i = y * p.w + x, j = Math.min(q.h - 1, y >> 1) * q.w + Math.min(q.w - 1, x >> 1), r = 1 - p.wt[i];
+      if (r <= 0) continue;
+      for (let c = 0; c < C; c++) p.v[c][i] += r * q.v[c][j];
+    }
+  }
+  return lv[0].v;
+}
+
+/**
+ * Builds everything Pop Mode needs from the depth map + subject matte.
+ * Subject = person cutout ∪ anything nearer (held objects, hands); pivot = depth of face/chest.
+ */
+export function buildPopLayers(prepared, matte, photo) {
+  const { d, w, h } = prepared, n = w * h;
+  const L = buildLayers(prepared);
+  let area = 0; if (matte) for (let i = 0; i < n; i++) area += matte[i] > 0.5 ? 1 : 0;
+  const usePerson = matte && area / n > 0.02;
+  // Snap the matte to the photo's real edges (keeps hair strands soft but tight).
+  let m = null;
+  if (usePerson) {
+    const gpx = pixels(photo, w, h), I = new Float32Array(n);
+    for (let i = 0; i < n; i++) I[i] = (0.299 * gpx[i * 4] + 0.587 * gpx[i * 4 + 1] + 0.114 * gpx[i * 4 + 2]) / 255;
+    m = guidedFilterPublic(I, matte, w, h, 2, 1e-3);
+  }
+  // Depth can add things the cutout misses (held objects, a hand) — but only if they're at least as
+  // close as the subject's body. Background objects with their own depth edges are excluded.
+  let bodyD;
+  if (m) {
+    const v = []; for (let i = 0; i < n; i += 3) if (m[i] > 0.5) v.push(d[i]);
+    v.sort((a, b) => a - b); bodyD = v.length ? v[Math.floor(v.length * 0.3)] : 0.6;
+  } else {
+    const v = []; for (let i = 0; i < n; i += 3) if (L.alpha[i] > 0.5) v.push(d[i]);
+    v.sort((a, b) => a - b); bodyD = v.length ? v[Math.floor(v.length * 0.75)] : 0.7;
+  }
+  const fgA = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const nearEnough = smooth(bodyD - 0.08, bodyD - 0.02, d[i]);
+    fgA[i] = Math.max(m ? m[i] : 0, L.alpha[i] * nearEnough);
+  }
+
+  // Subject box + pivot (median depth of the top 40% of the subject = face/upper chest).
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (fgA[y * w + x] > 0.5) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  let pivot = 0.65, subj = null;
+  if (x1 >= 0) {
+    const cut = y0 + (y1 - y0) * 0.4, vals = [];
+    for (let y = y0; y <= cut; y++) for (let x = x0; x <= x1; x++) { const i = y * w + x; if (fgA[i] > 0.5) vals.push(d[i]); }
+    vals.sort((a, b) => a - b); if (vals.length) pivot = vals[Math.floor(vals.length * 0.5)];
+    subj = { x0: x0 / w, y0: y0 / h, x1: (x1 + 1) / w, y1: (y1 + 1) / h };
+  }
+  // Near parts: clearly in front of the pivot (pointing hand, leaning shoulder, held object).
+  let nx0 = w, ny0 = h, nx1 = -1, ny1 = -1, nearCount = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x; if (fgA[i] > 0.5 && d[i] - pivot > 0.06) { nearCount++; if (x < nx0) nx0 = x; if (x > nx1) nx1 = x; if (y < ny0) ny0 = y; if (y > ny1) ny1 = y; }
+  }
+  const near = nearCount / n > 0.004 ? { x0: nx0 / w, y0: ny0 / h, x1: (nx1 + 1) / w, y1: (ny1 + 1) / h } : null;
+
+  // Hole behind the subject (grown to remove colour halos) + smooth background depth behind it.
+  const hard = new Float32Array(n); for (let i = 0; i < n; i++) hard[i] = fgA[i] > 0.15 ? 1 : 0;
+  const holeF = maxFilter(hard, w, h, 5), known = new Float32Array(n), hole = new Uint8Array(n); let hc = 0;
+  for (let i = 0; i < n; i++) { known[i] = 1 - holeF[i]; hole[i] = holeF[i] > 0.5 ? 1 : 0; hc += hole[i]; }
+  const holeSoft = boxBlur(holeF, w, h, 2);
+  const [bgFill] = pushPull([d], known, w, h);
+  const bgD = boxBlur(boxBlur(bgFill, w, h, 3), w, h, 3);
+  for (let i = 0; i < n; i++) bgD[i] = Math.min(bgD[i], d[i] * (1 - holeSoft[i]) + bgD[i] * holeSoft[i]);
+  // Instant colour fill behind the subject (upgraded later by the LaMa AI fill).
+  const px = pixels(photo, w, h), R = new Float32Array(n), G = new Float32Array(n), B = new Float32Array(n);
+  for (let i = 0; i < n; i++) { R[i] = px[i * 4]; G[i] = px[i * 4 + 1]; B[i] = px[i * 4 + 2]; }
+  const [fr, fg, fb] = pushPull([R, G, B], known, w, h);
+  const fc = document.createElement('canvas'); fc.width = w; fc.height = h;
+  const fx = fc.getContext('2d'), id = fx.createImageData(w, h);
+  for (let i = 0; i < n; i++) { id.data[i * 4] = fr[i]; id.data[i * 4 + 1] = fg[i]; id.data[i * 4 + 2] = fb[i]; id.data[i * 4 + 3] = 255; }
+  fx.putImageData(id, 0, 0);
+  const quickBg = compositeFill(photo, fc, holeSoft, w, h);
+  // Soft drop shadow source: heavily blurred subject silhouette.
+  const sr = Math.max(4, Math.round(Math.max(w, h) / 45));
+  const shadow = boxBlur(boxBlur(boxBlur(fgA, w, h, sr), w, h, sr), w, h, sr);
+  const alpha = boxBlur(fgA, w, h, 1);
+  return { w, h, fgD: L.fgD, bgD, alpha, hole, holeSoft, holeRatio: hc / n, plainD: L.plainD, shadow, pivot, subj, near, quickBg, person: usePerson };
+}
+
+function guidedFilterPublic(I, p, w, h, r, eps) {
+  const n = w * h, Ip = new Float32Array(n), II = new Float32Array(n);
+  for (let i = 0; i < n; i++) { Ip[i] = I[i] * p[i]; II[i] = I[i] * I[i]; }
+  const mI = boxBlur(I, w, h, r), mp = boxBlur(p, w, h, r), mIp = boxBlur(Ip, w, h, r), mII = boxBlur(II, w, h, r);
+  const a = new Float32Array(n), b = new Float32Array(n);
+  for (let i = 0; i < n; i++) { const v = mII[i] - mI[i] * mI[i], cv = mIp[i] - mI[i] * mp[i]; a[i] = cv / (v + eps); b[i] = mp[i] - a[i] * mI[i]; }
+  const ma = boxBlur(a, w, h, r), mb = boxBlur(b, w, h, r), q = new Float32Array(n);
+  for (let i = 0; i < n; i++) q[i] = Math.min(1, Math.max(0, ma[i] * I[i] + mb[i]));
+  return q;
 }

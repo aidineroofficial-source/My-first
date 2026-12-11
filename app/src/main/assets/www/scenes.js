@@ -105,7 +105,8 @@ const photoVS = `
 uniform sampler2D uDepth; uniform sampler2D uDepth2; uniform float uMix;
 uniform sampler2D uLut; uniform float uEq;
 uniform vec4 uRect; uniform float uRange; uniform float uPop; uniform vec3 uE0; uniform float uZBias;
-varying vec2 vUv; varying float vD; varying vec3 vP;
+uniform vec3 uEye;
+varying vec2 vUv; varying float vD; varying vec3 vP; varying vec2 vScreen;
 void main(){
   vUv = uv;
   float d0 = mix(texture2D(uDepth, uv).r, texture2D(uDepth2, uv).r, uMix);   // 0 = far, 1 = near
@@ -118,6 +119,9 @@ void main(){
   vec3 P = vec3(uE0.xy + (S - uE0.xy) * t, z);
   vec4 W = modelMatrix * vec4(P, 1.0);         // includes zoom (scene moved toward/away from you)
   vP = W.xyz;
+  // Where the line from the eye to this point crosses the glass (z = 0): used for the frame.
+  float tz = uEye.z / max(1.0, uEye.z - W.z);
+  vScreen = uEye.xy + (W.xy - uEye.xy) * tz;
   gl_Position = projectionMatrix * viewMatrix * W;
 }`;
 const photoFS = `
@@ -126,14 +130,26 @@ uniform sampler2D uLut; uniform float uEq;
 float D(vec2 p){ float d0 = mix(texture2D(uDepth, p).r, texture2D(uDepth2, p).r, uMix); return mix(d0, texture2D(uLut, vec2(d0 * 0.99609 + 0.00195, 0.5)).r, uEq); }
 uniform float uEdgeShade; uniform float uUseAlpha; uniform vec2 uTexel; uniform vec4 uRect; uniform float uRange;
 uniform vec3 uEye; uniform float uRelight; uniform float uShine; uniform float uSrgbIn;
-varying vec2 vUv; varying float vD; varying vec3 vP;
+uniform float uFrameOn; uniform vec4 uFrame; uniform float uBreakable; uniform float uPivotD;
+uniform float uDof; uniform sampler2D uShadow; uniform float uShadowAmt; uniform vec2 uShadowOff; uniform float uIsBg;
+varying vec2 vUv; varying float vD; varying vec3 vP; varying vec2 vScreen;
 vec3 srgbToLinear(vec3 c){ return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
 void main(){
   float a = 1.0;
   if (uUseAlpha > 0.5) { a = texture2D(uAlpha, vUv).r; if (a < 0.03) discard; }
-  vec4 c = texture2D(uPhoto, vUv);
+  // Frame-break: the background stays inside the frame; the subject (and anything nearer) may cross it.
+  if (uFrameOn > 0.5) {
+    bool inside = vScreen.x > uFrame.x && vScreen.x < uFrame.z && vScreen.y > uFrame.y && vScreen.y < uFrame.w;
+    if (!inside && (uBreakable < 0.5 || vD < uPivotD - 0.035)) discard;
+  }
+  // Depth cues: things behind the subject get a little softer and darker.
+  float far = clamp((uPivotD - vD) / max(uPivotD, 0.05), 0.0, 1.0) * uDof;
+  vec4 c = texture2D(uPhoto, vUv, far * 2.6);
   // Video frames arrive still sRGB-encoded (three.js only decodes them in its built-in materials).
   if (uSrgbIn > 0.5) c.rgb = srgbToLinear(c.rgb);
+  c.rgb *= 1.0 - 0.28 * far;
+  // Soft shadow of the subject cast onto the background.
+  if (uIsBg > 0.5 && uShadowAmt > 0.0) c.rgb *= 1.0 - uShadowAmt * texture2D(uShadow, vUv + uShadowOff).r;
   // Surface normal from the depth map -> light it, so shape reads as you move.
   vec2 st = uTexel * 2.0;
   float dl = D(vUv - vec2(st.x, 0.0)), dr = D(vUv + vec2(st.x, 0.0));
@@ -158,6 +174,9 @@ void main(){
 }`;
 
 function makeMat(transparent) {
+  const m = makeMat0(transparent); m.uniforms.uShadow.value = identityLut(); return m;
+}
+function makeMat0(transparent) {
   return new THREE.ShaderMaterial({
     vertexShader: photoVS, fragmentShader: photoFS, transparent, depthWrite: true,
     uniforms: {
@@ -166,6 +185,9 @@ function makeMat(transparent) {
       uEdgeShade: { value: 0.3 }, uUseAlpha: { value: 0 }, uTexel: { value: new THREE.Vector2(1 / 640, 1 / 640) },
       uEye: { value: new THREE.Vector3(0, 0, 350) }, uRelight: { value: 0.25 }, uShine: { value: 0.15 }, uSrgbIn: { value: 0 },
       uLut: { value: identityLut() }, uEq: { value: 0.6 },
+      uFrameOn: { value: 0 }, uFrame: { value: new THREE.Vector4(-1e4, -1e4, 1e4, 1e4) }, uBreakable: { value: transparent ? 1 : 0 },
+      uPivotD: { value: 0.5 }, uDof: { value: 0 }, uShadow: { value: null }, uShadowAmt: { value: 0 },
+      uShadowOff: { value: new THREE.Vector2(-0.012, 0.014) }, uIsBg: { value: transparent ? 0 : 1 },
     },
   });
 }
@@ -211,12 +233,14 @@ export class PhotoScene {
     this.bg = new THREE.Mesh(this.geo, this.bgMat); this.bg.frustumCulled = false; this.bg.renderOrder = 0;
     this.fg = new THREE.Mesh(this.geo, this.fgMat); this.fg.frustumCulled = false; this.fg.renderOrder = 1;
     this.group.add(this.bg, this.fg);
+    if (this.ring) this.group.add(this.ring);
   }
   _own(t) { this.owned.push(t); return t; }
 
   // Quick single-layer view (shown right away while the layers are being built).
   setLut(lut) {
     if (this.lut) this.lut.dispose();
+    this.lutArr = lut || null;
     this.lut = lut ? lutTex(lut) : null;
     for (const m of [this.fgMat, this.bgMat]) m.uniforms.uLut.value = this.lut || identityLut();
   }
@@ -243,6 +267,54 @@ export class PhotoScene {
 
   layout(W, H, S) { layoutMats([this.fgMat, this.bgMat], this.aspect, W, H, S); }
 
+  /** Depth value as the renderer sees it (after the depth-contrast curve). */
+  remap(d, eq) {
+    if (!this.lutArr) return d;
+    const f = Math.min(255, Math.max(0, d * 255)), i = Math.floor(f), j = Math.min(255, i + 1), t = f - i;
+    const l = this.lutArr[i] * (1 - t) + this.lutArr[j] * t;
+    return d + (l - d) * eq;
+  }
+
+  /** Pop Mode settings: { frameOn, frame: {x0,y0,x1,y1} (0..1 of image, y down), pivot, dof, shadow, shadowAmt } or null. */
+  setPop(p) {
+    this.popP = p;
+    if (this.shadowTex) { this.shadowTex.dispose(); this.shadowTex = null; }
+    if (p && p.shadow) this.shadowTex = dataTex(p.shadow);
+    for (const m of [this.fgMat, this.bgMat]) {
+      const u = m.uniforms;
+      u.uShadow.value = this.shadowTex || identityLut();
+      if (!p) { u.uFrameOn.value = 0; u.uDof.value = 0; u.uShadowAmt.value = 0; }
+    }
+    if (!this.ring) {
+      this.ring = new THREE.Group();
+      const mat = new THREE.MeshBasicMaterial({ color: 0xf2f2f2 });
+      for (let i = 0; i < 4; i++) this.ring.add(new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat));
+      this.group.add(this.ring);
+    }
+    if (!this.group.children.includes(this.ring)) this.group.add(this.ring);
+    this.ring.visible = !!(p && p.frameOn);
+  }
+
+  _updatePop(S) {
+    const p = this.popP; if (!p) return;
+    const r = this.fgMat.uniforms.uRect.value, w = r.z, h = r.w;
+    const X = (u) => (u - 0.5) * w, Y = (v) => (0.5 - v) * h;
+    const f = p.frame, x0 = X(f.x0), x1 = X(f.x1), y0 = Y(f.y1), y1 = Y(f.y0);
+    const pv = this.remap(p.pivot, S.eq);
+    for (const m of [this.fgMat, this.bgMat]) {
+      const u = m.uniforms;
+      u.uFrameOn.value = p.frameOn ? 1 : 0; u.uFrame.value.set(x0, y0, x1, y1);
+      u.uPivotD.value = pv; u.uDof.value = p.dof; u.uShadowAmt.value = p.shadowAmt;
+    }
+    // Frame border: four thin bars at the glass, just behind the subject's plane.
+    const t = Math.min(w, h) * 0.022, z = -0.3, bars = this.ring.children;
+    const set = (m, cx, cy, sx, sy) => { m.position.set(cx, cy, z); m.scale.set(sx, sy, 1); };
+    set(bars[0], (x0 + x1) / 2, y1 + t / 2, x1 - x0 + 2 * t, t);
+    set(bars[1], (x0 + x1) / 2, y0 - t / 2, x1 - x0 + 2 * t, t);
+    set(bars[2], x0 - t / 2, (y0 + y1) / 2, t, y1 - y0);
+    set(bars[3], x1 + t / 2, (y0 + y1) / 2, t, y1 - y0);
+  }
+
   update(S, eye) {
     for (const m of [this.fgMat, this.bgMat]) {
       const u = m.uniforms;
@@ -251,6 +323,7 @@ export class PhotoScene {
       u.uEdgeShade.value = this.layered ? 0.15 : 0.3;
       u.uEq.value = S.eq;
     }
+    if (this.popP) this._updatePop(S);
   }
 }
 

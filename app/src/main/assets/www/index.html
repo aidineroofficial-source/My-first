@@ -31,11 +31,28 @@
   <div class="seg" id="segScene">
     <button data-v="room">3D Room</button>
     <button data-v="photo">Photo</button>
+    <button data-v="pop">Pop</button>
     <button data-v="video">Video</button>
   </div>
   <div class="row" id="photoBtns">
     <button id="pickBtn" class="btn accent">Choose photo</button>
     <button id="sampleBtn" class="btn">Sample</button>
+  </div>
+
+  <div id="popCtl">
+    <p class="hint">Pop Mode plays 3D on its own: the subject stays locked while the world moves around it. No tilting needed.</p>
+    <div id="popSliders"></div>
+    <div class="label">Motion</div>
+    <div class="seg" id="segPopStyle">
+      <button data-v="orbit">Orbit</button>
+      <button data-v="orbitDolly">Orbit + zoom</button>
+      <button data-v="dolly">Zoom only</button>
+    </div>
+    <div class="toggles"><button class="toggle" id="popFrameBtn">Frame-break</button></div>
+    <div class="row">
+      <button id="exportMp4" class="btn accent">Export MP4</button>
+      <button id="exportGif" class="btn">Export GIF</button>
+    </div>
   </div>
 
   <div id="videoBtns">

@@ -4,7 +4,8 @@
 
 import * as THREE from './lib/three.module.js';
 import { HeadTracker } from './tracking.js';
-import { DepthEstimator, Inpainter, NATIVE, cancelFill, depthFromImage, prepareDepth, buildLayers, compositeFill, toTex, loadBitmap, toCanvas, depthLUT } from './depth.js';
+import { DepthEstimator, Inpainter, NATIVE, cancelFill, depthFromImage, prepareDepth, buildLayers, compositeFill, toTex, loadBitmap, toCanvas, depthLUT, Matter, buildPopLayers } from './depth.js';
+import { popEye, chooseFrame, exportVideo, exportGif, saveBlob, LOOP_S } from './pop.js';
 import { RoomScene, PhotoScene, VideoScene } from './scenes.js';
 import { openVideo, convertVideo, QUALITY, openNativeVideo } from './video.js';
 import { MotionLoop } from './loop.js';
@@ -17,6 +18,7 @@ const DEFAULTS = {
   fit: 'fill', showCam: false, showStats: false, layers: true, frame: true, gyroAssist: true, camLatency: 60,
   viewDist: 350, fov: 84, ipd: 63, camOffset: 72, invertX: false, invertY: false,
   videoQuality: 'balanced', sound: false,
+  popStrength: 0.6, popStyle: 'orbitDolly', popFrame: true,
   zoom: 0, loopSpeed: 1, loopSmooth: 0.5, loopAmp: 60, loopZoom: 70,
 };
 // Settings version: bump to push new defaults over values saved by older versions.
@@ -160,9 +162,11 @@ async function showPhoto(canvasImg, depthRaw) {
   cancelFill();   // never make a new photo wait behind the previous photo's fill
   busy('Building 3D…');
   await nextFrame();
-  const prepared = prepareDepth(depthRaw, canvasImg);
+  const prepared = depthRaw ? prepareDepth(depthRaw, canvasImg) : current.prepared;
+  if (S.scene === 'pop') { current = { canvas: canvasImg, prepared }; busy(null); return runPop(token); }
   const L = buildLayers(prepared);
-  current = { canvas: canvasImg, L };
+  current = { canvas: canvasImg, L, prepared };
+  photo.setPop(null);
   // 1) Show it in 3D right away.
   photo.setSimple(canvasImg, toTex(L.plainD, L.w, L.h), renderer);
   photo.setLut(depthLUT([L.plainD]));
@@ -171,6 +175,84 @@ async function showPhoto(canvasImg, depthRaw) {
   busy(null);
   // 2) In the background, cut the subject out and AI-fill what's hidden behind it.
   if (S.layers) enhance(token);
+}
+
+// ---------- Pop Mode ------------------------------------------------------------------------------
+const matter = new Matter();
+let popT0 = performance.now(), exporting = false;
+
+async function runPop(token) {
+  const c = current; if (!c || !c.prepared) return;
+  const t0 = performance.now();
+  busy('Cutting out the subject…');
+  let matte = null;
+  try { matte = await matter.matte(c.canvas, c.prepared.w, c.prepared.h); } catch (e) { console.warn('matte failed, depth-only cutout', e); }
+  if (token !== photoToken) return;
+  busy('Building 3D layers…'); await nextFrame();
+  const P = buildPopLayers(c.prepared, matte, c.canvas);
+  c.P = P; c.L = P;
+  photo.setLayers(c.canvas, P.quickBg, { fgD: toTex(P.fgD, P.w, P.h), bgD: toTex(P.bgD, P.w, P.h), alpha: toTex(P.alpha, P.w, P.h) }, renderer);
+  photo.setLut(depthLUT([P.plainD]));
+  applyPopParams();
+  photo.layout(SCREEN.W, SCREEN.H, Object.assign({}, S, { fit: 'fit' }));
+  room.group.visible = false; photo.group.visible = true;
+  popT0 = performance.now();
+  busy(null);
+  if (S.showStats) toast(`Pop ready in ${((performance.now() - t0) / 1000).toFixed(1)} s${P.person ? ' · person cutout' : ''}`);
+  // Upgrade the instant fill with the AI fill in the background.
+  if (S.layers && P.holeRatio > 0.002) {
+    try {
+      enhanceMsg = 'Refining background…';
+      const filled = await inpainter.fill(c.canvas, P.hole, P.w, P.h);
+      if (token !== photoToken || S.scene !== 'pop') { enhanceMsg = ''; return; }
+      const bg = compositeFill(c.canvas, filled, P.holeSoft, P.w, P.h);
+      photo.setLayers(c.canvas, bg, { fgD: toTex(P.fgD, P.w, P.h), bgD: toTex(P.bgD, P.w, P.h), alpha: toTex(P.alpha, P.w, P.h) }, renderer);
+      photo.layout(SCREEN.W, SCREEN.H, Object.assign({}, S, { fit: 'fit' }));
+    } catch (e) { if (String(e && e.message) !== 'cancelled') console.warn(e); }
+    enhanceMsg = '';
+  }
+}
+
+function applyPopParams() {
+  const P = current && current.P; if (!P) return;
+  photo.setPop({ frameOn: S.popFrame, frame: chooseFrame(P), pivot: P.pivot, dof: 0.25 + 0.45 * S.popStrength,
+                 shadow: toTex(P.shadow, P.w, P.h), shadowAmt: 0.3 + 0.2 * S.popStrength });
+}
+
+/** Settings + eye for Pop Mode at loop time t (seconds). */
+function popState(t) {
+  const P = current.P, k = S.popStrength;
+  const eq = 0.45 + 0.45 * k, depth = 110 + 230 * k;
+  const pv = photo.remap(P.pivot, eq);
+  const S2 = Object.assign({}, S, { depth, eq, pop: 1 - pv, fit: 'fit' });
+  const imgW = photo.fgMat.uniforms.uRect.value.z;
+  const eye = popEye(t, { strength: k, style: S.popStyle, imgW, farZ: depth * pv, D0: S.viewDist });
+  return { S2, eye };
+}
+
+function renderPopAt(t) {
+  const { S2, eye } = popState(t);
+  room.group.position.z = 0; photo.group.position.z = 0; photo.group.updateMatrixWorld();
+  applyOffAxis(eye); photo.update(S2, eye); renderer.render(scene, camera);
+}
+
+async function doExport(kind) {
+  if (!(current && current.P) || exporting) return;
+  exporting = true; panel.classList.add('hidden');
+  try {
+    let out;
+    if (kind === 'gif') {
+      out = await exportGif(canvas, (t) => renderPopAt(t), (p) => busy(`Making GIF… ${Math.round(p * 100)}%`));
+    } else {
+      busy('Recording video…');
+      exporting = false;   // MP4 records the live animation
+      out = await exportVideo(canvas, () => { popT0 = performance.now(); }, (p) => busy(`Recording ${LOOP_S}-second loop… ${Math.round(p * 100)}%`));
+    }
+    busy('Saving…');
+    const name = `OnyxPop_${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}.${out.ext}`;
+    toast(await saveBlob(out.blob, name, out.type));
+  } catch (e) { console.error(e); toast('Export failed: ' + (e.message || e)); }
+  exporting = false; busy(null);
 }
 
 async function enhance(token) {
@@ -306,9 +388,17 @@ fileInput.addEventListener('change', () => { const f = fileInput.files && fileIn
 
 function setScene(v) {
   if (v === 'video' && !vscene.mesh) { S.scene = v; syncUI(); renderVideoList(); return; }   // wait for a video to be chosen
+  const was = S.scene;
   S.scene = v; save(); syncUI();
   room.group.visible = v === 'room';
-  photo.group.visible = v === 'photo';
+  photo.group.visible = v === 'photo' || v === 'pop';
+  if (v === 'pop' && was !== 'pop') {
+    if (current && current.prepared && current.canvas) { if (!current.P) runPop(++photoToken); else { applyPopParams(); popT0 = performance.now(); } }
+    else loadSample();
+  } else if (v === 'photo' && was === 'pop') {
+    photo.setPop(null);
+    if (current && current.prepared) showPhoto(current.canvas, null).catch(() => {});
+  }
   vscene.group.visible = v === 'video';
   if (vscene.video) { if (v === 'video') vscene.video.play().catch(() => {}); else vscene.video.pause(); }
   if (v === 'photo' && !photo.mesh) loadSample();
@@ -374,17 +464,22 @@ function buildToggles(host, list) {
   }
 }
 buildSliders($('sliders'), SLIDERS); buildSliders($('advSliders'), ADV); buildSliders($('loopSliders'), LOOP_SLIDERS);
+const POP_SLIDERS = [{ k: 'popStrength', label: 'Pop strength', min: 0, max: 1, step: 0.01, fmt: (v) => Math.round(v * 100) + '%', after: () => applyPopParams() }];
+buildSliders($('popSliders'), POP_SLIDERS);
 buildToggles($('toggles'), TOGGLES); buildToggles($('advToggles'), ADV_TOGGLES);
 
 function syncUI() {
   for (const b of $('segScene').children) b.classList.toggle('on', b.dataset.v === S.scene);
   for (const b of $('segTrack').children) b.classList.toggle('on', b.dataset.v === S.track);
-  $('photoBtns').style.display = S.scene === 'photo' ? 'flex' : 'none';
+  $('photoBtns').style.display = S.scene === 'photo' || S.scene === 'pop' ? 'flex' : 'none';
+  $('popCtl').style.display = S.scene === 'pop' ? '' : 'none';
+  for (const b of $('segPopStyle').children) b.classList.toggle('on', b.dataset.v === S.popStyle);
+  $('popFrameBtn').classList.toggle('on', S.popFrame);
   $('videoBtns').style.display = S.scene === 'video' ? '' : 'none';
   for (const b of $('segQuality').children) b.classList.toggle('on', b.dataset.v === S.videoQuality);
   for (const el of document.querySelectorAll('[data-photo]')) el.style.display = S.scene === 'photo' || S.scene === 'video' ? '' : 'none';
   for (const t of [...TOGGLES, ...ADV_TOGGLES]) t.el.classList.toggle('on', t.on());
-  for (const s of [...SLIDERS, ...ADV, ...LOOP_SLIDERS]) s.sync && s.sync();
+  for (const s of [...SLIDERS, ...ADV, ...LOOP_SLIDERS, ...POP_SLIDERS]) s.sync && s.sync();
   const rb = $('recBtn'); rb.className = loop.state; rb.querySelector('span').textContent = loop.state === 'rec' ? 'Stop' : loop.state === 'play' ? 'Live' : 'Rec';
   $('playSaved').disabled = !(loop.curve && loop.curve.kind === 'recorded');
   $('cam').classList.toggle('show', S.showCam && S.track === 'face');
@@ -395,6 +490,10 @@ function syncUI() {
 $('segScene').addEventListener('click', (e) => { const v = e.target.dataset.v; if (v) setScene(v); });
 $('segTrack').addEventListener('click', (e) => { const v = e.target.dataset.v; if (v) setTrack(v); });
 $('pickBtn').addEventListener('click', () => fileInput.click());
+$('segPopStyle').addEventListener('click', (e) => { const v = e.target.dataset.v; if (v) { S.popStyle = v; save(); syncUI(); popT0 = performance.now(); } });
+$('popFrameBtn').addEventListener('click', () => { S.popFrame = !S.popFrame; save(); syncUI(); applyPopParams(); });
+$('exportMp4').addEventListener('click', () => doExport('mp4'));
+$('exportGif').addEventListener('click', () => doExport('gif'));
 $('pickVideoBtn').addEventListener('click', () => {
   if (NATIVE) { panel.classList.add('hidden'); OnyxNative.pickVideo(S.videoQuality); } else videoInput.click();
 });
@@ -429,6 +528,14 @@ const dot = $('dot'), statusEl = $('status'), statsEl = $('stats');
 let frames = 0, fpsT = performance.now(), fps = 0;
 
 function frame(now) {
+  if (exporting) { requestAnimationFrame(frame); return; }   // GIF export drives the renderer itself
+  if (S.scene === 'pop' && current && current.P) {
+    tracker.update(now, SCREEN);
+    renderPopAt((now - popT0) / 1000);
+    frames++;
+    if (now - fpsT > 500) { fps = Math.round(frames * 1000 / (now - fpsT)); frames = 0; fpsT = now; statusEl.textContent = 'Pop · auto 3D' + (enhanceMsg ? ' · ' + enhanceMsg : ''); dot.className = 'on'; if (S.showStats) statsEl.textContent = `${fps} fps`; }
+    requestAnimationFrame(frame); return;
+  }
   const live = tracker.update(now, SCREEN);
   let eye = { x: live.x, y: live.y, z: live.z }, zoom = S.zoom;
   if (loop.state === 'rec') loop.addSample(now, eye, zoom);
@@ -462,7 +569,7 @@ function frame(now) {
 // ---------- Start --------------------------------------------------------------------------------
 
 // Test hook (used by automated checks; harmless on the phone).
-window.__onyx = { S, tracker, loop, vscene, loadVideoFile, playNative, NATIVE, recTap, playPreset, setScene, setTrack, loadSample, loadPhotoFile, estimator, inpainter, photo, room, SCREEN: () => SCREEN, enh: () => enhanceMsg };
+window.__onyx = { S, tracker, loop, vscene, loadVideoFile, playNative, NATIVE, doExport, popState, cur: () => current, recTap, playPreset, setScene, setTrack, loadSample, loadPhotoFile, estimator, inpainter, photo, room, SCREEN: () => SCREEN, enh: () => enhanceMsg };
 
 resize();
 syncUI();
