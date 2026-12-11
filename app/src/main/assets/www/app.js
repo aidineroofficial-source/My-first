@@ -4,7 +4,7 @@
 
 import * as THREE from './lib/three.module.js';
 import { HeadTracker } from './tracking.js';
-import { DepthEstimator, Inpainter, NATIVE, cancelFill, depthFromImage, prepareDepth, buildLayers, compositeFill, toTex, loadBitmap, toCanvas } from './depth.js';
+import { DepthEstimator, Inpainter, NATIVE, cancelFill, depthFromImage, prepareDepth, buildLayers, compositeFill, toTex, loadBitmap, toCanvas, depthLUT } from './depth.js';
 import { RoomScene, PhotoScene, VideoScene } from './scenes.js';
 import { openVideo, convertVideo, QUALITY, openNativeVideo } from './video.js';
 import { MotionLoop } from './loop.js';
@@ -13,13 +13,17 @@ import { MotionLoop } from './loop.js';
 
 const DEFAULTS = {
   scene: 'room', track: 'face',
-  depth: 110, pop: 0.3, boost: 1.0, smoothing: 0.45, predict: 1.0, relight: 0.25,
+  depth: 150, pop: 0.45, boost: 1.25, smoothing: 0.45, predict: 1.0, relight: 0.3, eq: 0.6,
   fit: 'fill', showCam: false, showStats: false, layers: true, frame: true, gyroAssist: true, camLatency: 60,
   viewDist: 350, fov: 84, ipd: 63, camOffset: 72, invertX: false, invertY: false,
   videoQuality: 'balanced', sound: false,
   zoom: 0, loopSpeed: 1, loopSmooth: 0.5, loopAmp: 60, loopZoom: 70,
 };
-const S = Object.assign({}, DEFAULTS, readStore());
+// Settings version: bump to push new defaults over values saved by older versions.
+const SETTINGS_VERSION = 2;
+const stored = readStore();
+if ((stored.v || 1) < SETTINGS_VERSION) { for (const k of ['depth', 'pop', 'boost', 'relight', 'eq']) delete stored[k]; }
+const S = Object.assign({}, DEFAULTS, stored, { v: SETTINGS_VERSION });
 function readStore() { try { return JSON.parse(localStorage.getItem('onyxDepth') || '{}'); } catch { return {}; } }
 function save() { try { localStorage.setItem('onyxDepth', JSON.stringify(S)); } catch {} }
 
@@ -161,6 +165,7 @@ async function showPhoto(canvasImg, depthRaw) {
   current = { canvas: canvasImg, L };
   // 1) Show it in 3D right away.
   photo.setSimple(canvasImg, toTex(L.plainD, L.w, L.h), renderer);
+  photo.setLut(depthLUT([L.plainD]));
   photo.layout(SCREEN.W, SCREEN.H, S);
   setScene('photo');
   busy(null);
@@ -179,6 +184,7 @@ async function enhance(token) {
     if (token !== photoToken) return;
     const bgCanvas = compositeFill(img, filled, L.holeSoft, L.w, L.h);
     photo.setLayers(img, bgCanvas, { fgD: toTex(L.fgD, L.w, L.h), bgD: toTex(L.bgD, L.w, L.h), alpha: toTex(L.alpha, L.w, L.h) }, renderer);
+    photo.setLut(depthLUT([L.plainD]));
     photo.layout(SCREEN.W, SCREEN.H, S);
     enhanceMsg = '';
     toast(`Layers ready${S.showStats ? ' in ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s' : ''} — lean to look around`);
@@ -224,7 +230,7 @@ async function loadVideoFile(file) {
     const depth = await convertVideo(file, v, S.videoQuality, (p, eta) => {
       busy(`Making 3D video… ${Math.round(p * 100)}%` + (eta > 1 ? ` · about ${fmtTime(eta)} left` : ''), true);
     }, () => convertCancel);
-    vscene.set(v, depth);
+    vscene.set(v, depth, videoLut(depth));
     vscene.layout(SCREEN.W, SCREEN.H, S);
     v.currentTime = 0; v.muted = !S.sound; v.loop = true;
     setScene('video');
@@ -253,7 +259,7 @@ async function playNative(id) {
   try {
     const { video, depth } = await openNativeVideo(id);
     if (vscene.video && vscene.video !== video) vscene.clear();
-    vscene.set(video, depth); vscene.layout(SCREEN.W, SCREEN.H, S);
+    vscene.set(video, depth, videoLut(depth)); vscene.layout(SCREEN.W, SCREEN.H, S);
     video.muted = !S.sound; video.currentTime = 0;
     vscene.mesh && setScene('video');
     await video.play().catch(() => {});
@@ -286,6 +292,11 @@ function renderVideoList() {
 }
 document.getElementById('jobCancel').addEventListener('click', () => { try { OnyxNative.cancelVideo(); } catch {} });
 
+function videoLut(depth) {
+  const pick = []; const step = Math.max(1, Math.floor(depth.n / 12));
+  for (let i = 0; i < depth.n; i += step) pick.push(depth.frames[i]);
+  return depthLUT(pick, THREE.DataUtils.fromHalfFloat);
+}
 const fmtTime = (s) => s >= 90 ? Math.round(s / 60) + ' min' : Math.round(s) + ' s';
 const videoInput = document.getElementById('videoFile');
 videoInput.addEventListener('change', () => { const f = videoInput.files && videoInput.files[0]; if (f) loadVideoFile(f); videoInput.value = ''; });
@@ -308,8 +319,9 @@ function setScene(v) {
 const $ = (id) => document.getElementById(id);
 const panel = $('panel');
 const SLIDERS = [
-  { k: 'depth', label: 'Depth', min: 10, max: 260, step: 1, fmt: (v) => v + ' mm', photo: true },
+  { k: 'depth', label: 'Depth', min: 10, max: 400, step: 1, fmt: (v) => v + ' mm', photo: true },
   { k: 'pop', label: 'Pop-out', min: 0, max: 0.9, step: 0.01, fmt: (v) => Math.round(v * 100) + '%', photo: true },
+  { k: 'eq', label: 'Depth contrast', min: 0, max: 1, step: 0.01, fmt: (v) => Math.round(v * 100) + '%', photo: true },
   { k: 'relight', label: 'Relight', min: 0, max: 1, step: 0.01, fmt: (v) => Math.round(v * 100) + '%', photo: true },
   { k: 'boost', label: 'Parallax boost', min: 1, max: 3, step: 0.05, fmt: (v) => v.toFixed(2) + '×' },
   { k: 'smoothing', label: 'Smoothing', min: 0, max: 1, step: 0.01, fmt: (v) => Math.round(v * 100) + '%', after: () => tracker.applySmoothing() },

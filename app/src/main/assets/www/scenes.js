@@ -103,11 +103,14 @@ export class RoomScene {
 
 const photoVS = `
 uniform sampler2D uDepth; uniform sampler2D uDepth2; uniform float uMix;
+uniform sampler2D uLut; uniform float uEq;
 uniform vec4 uRect; uniform float uRange; uniform float uPop; uniform vec3 uE0; uniform float uZBias;
 varying vec2 vUv; varying float vD; varying vec3 vP;
 void main(){
   vUv = uv;
-  float d = mix(texture2D(uDepth, uv).r, texture2D(uDepth2, uv).r, uMix);   // 0 = far, 1 = near
+  float d0 = mix(texture2D(uDepth, uv).r, texture2D(uDepth2, uv).r, uMix);   // 0 = far, 1 = near
+  // Depth contrast: per-image curve that spreads depths out so the subject separates from the background.
+  float d = mix(d0, texture2D(uLut, vec2(d0 * 0.99609 + 0.00195, 0.5)).r, uEq);
   vD = d;
   float z = uRange * (d - (1.0 - uPop)) + uZBias;
   vec2 S = uRect.xy + (uv - 0.5) * uRect.zw;   // where this pixel sits on the screen
@@ -119,14 +122,18 @@ void main(){
 }`;
 const photoFS = `
 uniform sampler2D uPhoto; uniform sampler2D uDepth; uniform sampler2D uDepth2; uniform float uMix; uniform sampler2D uAlpha;
-float D(vec2 p){ return mix(texture2D(uDepth, p).r, texture2D(uDepth2, p).r, uMix); }
+uniform sampler2D uLut; uniform float uEq;
+float D(vec2 p){ float d0 = mix(texture2D(uDepth, p).r, texture2D(uDepth2, p).r, uMix); return mix(d0, texture2D(uLut, vec2(d0 * 0.99609 + 0.00195, 0.5)).r, uEq); }
 uniform float uEdgeShade; uniform float uUseAlpha; uniform vec2 uTexel; uniform vec4 uRect; uniform float uRange;
-uniform vec3 uEye; uniform float uRelight; uniform float uShine;
+uniform vec3 uEye; uniform float uRelight; uniform float uShine; uniform float uSrgbIn;
 varying vec2 vUv; varying float vD; varying vec3 vP;
+vec3 srgbToLinear(vec3 c){ return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
 void main(){
   float a = 1.0;
   if (uUseAlpha > 0.5) { a = texture2D(uAlpha, vUv).r; if (a < 0.03) discard; }
   vec4 c = texture2D(uPhoto, vUv);
+  // Video frames arrive still sRGB-encoded (three.js only decodes them in its built-in materials).
+  if (uSrgbIn > 0.5) c.rgb = srgbToLinear(c.rgb);
   // Surface normal from the depth map -> light it, so shape reads as you move.
   vec2 st = uTexel * 2.0;
   float dl = D(vUv - vec2(st.x, 0.0)), dr = D(vUv + vec2(st.x, 0.0));
@@ -139,6 +146,10 @@ void main(){
   float spec = pow(max(dot(N, normalize(L + V)), 0.0), 48.0);
   c.rgb *= mix(1.0, 0.72 + 0.45 * diff, uRelight);
   c.rgb += spec * uShine * 0.35;
+  // Contact shading: darken spots that sit behind their surroundings (a strong depth cue).
+  vec2 r = uTexel * 7.0; float dc = D(vUv);
+  float around = 0.25 * (D(vUv + vec2(r.x, 0.0)) + D(vUv - vec2(r.x, 0.0)) + D(vUv + vec2(0.0, r.y)) + D(vUv - vec2(0.0, r.y)));
+  c.rgb *= 1.0 - clamp((around - dc) * 4.0, 0.0, 0.35) * uRelight * 2.0;
   // Shade stretched regions (big depth jumps) so any remaining smears read as shadow.
   float s = smoothstep(0.015, 0.06, fwidth(vD));
   c.rgb *= 1.0 - uEdgeShade * s;
@@ -153,10 +164,18 @@ function makeMat(transparent) {
       uPhoto: { value: null }, uDepth: { value: null }, uDepth2: { value: null }, uMix: { value: 0 }, uAlpha: { value: null }, uRect: { value: new THREE.Vector4() },
       uRange: { value: 90 }, uPop: { value: 0.35 }, uE0: { value: new THREE.Vector3(0, 0, 350) }, uZBias: { value: 0 },
       uEdgeShade: { value: 0.3 }, uUseAlpha: { value: 0 }, uTexel: { value: new THREE.Vector2(1 / 640, 1 / 640) },
-      uEye: { value: new THREE.Vector3(0, 0, 350) }, uRelight: { value: 0.25 }, uShine: { value: 0.15 },
+      uEye: { value: new THREE.Vector3(0, 0, 350) }, uRelight: { value: 0.25 }, uShine: { value: 0.15 }, uSrgbIn: { value: 0 },
+      uLut: { value: identityLut() }, uEq: { value: 0.6 },
     },
   });
 }
+
+let _idLut = null;
+function identityLut() {
+  if (!_idLut) { const a = new Float32Array(256); for (let i = 0; i < 256; i++) a[i] = i / 255; _idLut = dataTex({ data: a, w: 256, h: 1 }); }
+  return _idLut;
+}
+export function lutTex(lut) { return dataTex({ data: lut, w: 256, h: 1 }); }
 
 function dataTex(t) {
   let half = t.data;
@@ -196,6 +215,12 @@ export class PhotoScene {
   _own(t) { this.owned.push(t); return t; }
 
   // Quick single-layer view (shown right away while the layers are being built).
+  setLut(lut) {
+    if (this.lut) this.lut.dispose();
+    this.lut = lut ? lutTex(lut) : null;
+    for (const m of [this.fgMat, this.bgMat]) m.uniforms.uLut.value = this.lut || identityLut();
+  }
+
   setSimple(canvas, depthTex, renderer) {
     this._reset(canvas.width / canvas.height);
     const u = this.fgMat.uniforms, p = this._own(photoTex(canvas, renderer)), d = this._own(dataTex(depthTex));
@@ -224,6 +249,7 @@ export class PhotoScene {
       u.uRange.value = S.depth; u.uPop.value = S.pop; u.uE0.value.set(0, 0, S.viewDist);
       u.uEye.value.set(eye.x, eye.y, eye.z); u.uRelight.value = S.relight; u.uShine.value = S.relight * 0.6;
       u.uEdgeShade.value = this.layered ? 0.15 : 0.3;
+      u.uEq.value = S.eq;
     }
   }
 }
@@ -245,8 +271,11 @@ export class VideoScene {
     this.mesh = null; this.video = null; this.depth = null; this.aspect = 16 / 9; this.cur = -1;
   }
 
-  set(video, depth) {
+  set(video, depth, lut) {
     this.clear();
+    if (this.lut) this.lut.dispose();
+    this.lut = lut ? lutTex(lut) : null;
+    this.mat.uniforms.uLut.value = this.lut || identityLut();
     this.video = video; this.depth = depth;
     this.aspect = video.videoWidth / video.videoHeight;
     const vt = new THREE.VideoTexture(video);
@@ -255,6 +284,7 @@ export class VideoScene {
     this.tA = mk(depth.frames[0]); this.tB = mk(depth.frames[1 % depth.n]);
     const u = this.mat.uniforms;
     u.uPhoto.value = vt; u.uDepth.value = this.tA; u.uDepth2.value = this.tB; u.uMix.value = 0; u.uUseAlpha.value = 0;
+    u.uSrgbIn.value = 1;
     u.uTexel.value.set(1 / depth.w, 1 / depth.h);
     const segX = 256, segY = Math.max(2, Math.round(segX / this.aspect));
     this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1, segX, segY), this.mat);
@@ -286,5 +316,6 @@ export class VideoScene {
     u.uRange.value = S.depth; u.uPop.value = S.pop; u.uE0.value.set(0, 0, S.viewDist);
     u.uEye.value.set(eye.x, eye.y, eye.z); u.uRelight.value = S.relight * 0.6; u.uShine.value = S.relight * 0.3;
     u.uEdgeShade.value = 0.3;
+    u.uEq.value = S.eq;
   }
 }

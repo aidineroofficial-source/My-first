@@ -308,3 +308,25 @@ export function boxBlur(a, w, h, r) {
   }
   return o;
 }
+
+// Depth contrast curve: a softened histogram equalisation of the depth values (256-entry LUT).
+// Spreads crowded depth ranges apart so the subject separates from what's behind it.
+// `samples`: array of { data, get(i) } sources; accepts Float32Array (0..1) or half-float Uint16Array.
+export function depthLUT(arrays, halfToFloat) {
+  const hist = new Float64Array(256);
+  for (const a of arrays) {
+    const step = Math.max(1, Math.floor(a.length / 60000));
+    for (let i = 0; i < a.length; i += step) {
+      const v = halfToFloat && a instanceof Uint16Array ? halfToFloat(a[i]) : a[i];
+      hist[Math.min(255, Math.max(0, Math.round(v * 255)))]++;
+    }
+  }
+  // Square-root damping keeps it from over-flattening big uniform areas (sky, walls).
+  let total = 0; for (let i = 0; i < 256; i++) { hist[i] = Math.sqrt(hist[i]); total += hist[i]; }
+  const lut = new Float32Array(256); let acc = 0;
+  for (let i = 0; i < 256; i++) { acc += hist[i]; lut[i] = total > 0 ? acc / total : i / 255; }
+  // Keep the ends anchored: farthest stays far, nearest stays near.
+  const lo = lut[0], hi = lut[255] - lo || 1;
+  for (let i = 0; i < 256; i++) lut[i] = (lut[i] - lo) / hi;
+  return lut;
+}
